@@ -25,10 +25,12 @@ try { Invoke-RestMethod http://127.0.0.1:11434/api/tags -TimeoutSec 5 | Out-Null
     if (-not $ready) { throw 'Ollama service did not become ready.' }
 }
 $archive=Join-Path $PSScriptRoot 'TalkingTess-local-assets.zip'
-if ((Test-Path $archive) -and -not (Test-Path private/tess-portrait.webp)) {
+if ((Test-Path $archive) -and -not (Test-Path private/tess-portrait.webp) -and -not (Test-Path private/tess-reference.wav)) {
     py -3.11 import_assets.py $archive
     if ($LASTEXITCODE -ne 0) { throw 'Asset import failed' }
 }
+py -3.11 preflight.py
+if ($LASTEXITCODE -ne 0) { throw 'Canonical assets missing or invalid. Put TalkingTess-local-assets.zip beside install.cmd, or restore the expected files in private.' }
 $model=if ($env:TESS_MODEL) {$env:TESS_MODEL} else {'qwen2.5:7b'}
 ollama pull $model
 if ($LASTEXITCODE -ne 0) { throw 'Model download failed.' }
