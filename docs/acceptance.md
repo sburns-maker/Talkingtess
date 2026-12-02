@@ -1,0 +1,5 @@
+# Release acceptance
+Automated: Python unit tests, Node provider tests, JS syntax, Windows and Ubuntu CI. These checks mock inference and cannot verify microphone, voice quality, authentication, or GPU performance.
+On the Windows target: run diagnostics; install and benchmark Ollama; import canonical authorized assets; test microphone capture and transcription; benchmark cold/warm synthesis; listen to voice for identity similarity; run a 12-minute turn-based conversation; verify optional ChatGPT sign-in, model discovery and a completed request using plan allowance after disabling extra-credit spending; test denial and disconnect; verify no personal memory is transmitted to ChatGPT.
+Animation: motion clips are not synchronized speech or true facial animation. Test optional clips and portrait fallback. Real-time renderer remains a separate hardware/licensing integration gate.
+Do not call this production-ready or enable remote access before target tests. Calendar/email, business sales, camera awareness and automatic updates are deferred; no credentials or external actions enabled.
