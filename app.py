@@ -120,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
             if p.is_file(): return self.respond(200,p.read_bytes(),mime)
         if self.path.startswith("/motion/"):
             p=avatar.clip(PRIVATE,self.path.removeprefix("/motion/"))
-            if p is not None: return self.respond(200,p.read_bytes(),"video/mp4")
+            if p is not None: return self.video(p)
         if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips(),"chatgpt":cloud_ready()})
         if self.path=="/memory": return self.output(200,memory.list_notes(PRIVATE))
         if self.path=="/history": return self.output(200,history())
