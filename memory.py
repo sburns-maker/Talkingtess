@@ -1,11 +1,17 @@
 """User-managed durable memory, separate from automatic conversation history."""
+from contextlib import contextmanager
 import json, pathlib, sqlite3
 MAX_NOTES=40
+@contextmanager
 def connect(private):
     private.mkdir(exist_ok=True)
     c=sqlite3.connect(private/"memory.sqlite")
-    c.execute("CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT NOT NULL)")
-    return c
+    try:
+        with c:
+            c.execute("CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT NOT NULL)")
+            yield c
+    finally:
+        c.close()
 def list_notes(private):
     with connect(private) as c:
         return [{"id":i,"text":t} for i,t in c.execute("SELECT id,text FROM notes ORDER BY id")]
