@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, urllib.request, base64, binascii
 from voice.client import Worker
-import avatar, memory, shutil
+import avatar, memory, shutil, vision, render
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT=pathlib.Path(__file__).resolve().parent
 PRIVATE=ROOT/"private"
@@ -118,7 +118,7 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError,ConnectionResetError): pass
     def do_GET(self):
         if not self.allowed(): return self.output(403,{"error":"Local access only"})
-        if self.path=="/avatar.js": return self.respond(200,(ROOT/"avatar.js").read_bytes(),"text/javascript; charset=utf-8")
+        if self.path in ("/avatar.js","/camera.js","/playback.js"): return self.respond(200,(ROOT/self.path[1:]).read_bytes(),"text/javascript; charset=utf-8")
         for state,indices in avatar_clips().items():
             for i in indices:
                 if self.path==f"/avatar/{state}/{i}": return self.video(PRIVATE/(f"tess-{state}-{i}.mp4" if i else f"tess-{state}.mp4"))
@@ -129,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/motion/"):
             p=avatar.clip(PRIVATE,self.path.removeprefix("/motion/"))
             if p is not None: return self.video(p)
-        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips(),"chatgpt":cloud_ready()})
+        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips(),"chatgpt":cloud_ready(),"render":render.configured(PRIVATE),"vision_model":vision.MODEL})
         if self.path=="/memory": return self.output(200,memory.list_notes(PRIVATE))
         if self.path=="/history": return self.output(200,history())
         if self.path=="/history/chatgpt": return self.output(200,history("chatgpt"))
@@ -139,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type()!="application/json": return self.output(415,{"error":"JSON required"})
         try:
             n=int(self.headers.get("Content-Length","0"))
-            if not 0<n<=(12*1024*1024 if self.path=="/transcribe" else 65536): raise ValueError()
+            if not 0<n<=(12*1024*1024 if self.path in ("/transcribe","/vision") else 65536): raise ValueError()
             data=json.loads(self.rfile.read(n))
             if not isinstance(data,dict): raise ValueError()
             text=data.get("text","")
@@ -152,6 +152,10 @@ class Handler(BaseHTTPRequestHandler):
                 memory.remove(PRIVATE,data.get("id")); return self.output(200,{"ok":True})
             if self.path in ("/cloud/status","/cloud/connect","/cloud/models","/cloud/disconnect"):
                 return self.output(200,cloud(self.path.rsplit("/",1)[1]))
+            if self.path=="/vision": return self.output(200,{"reply":vision.inspect_image(data.get("image"),text)})
+            if self.path=="/render" and 0<len(text.strip())<=500:
+                if not render.configured(PRIVATE): return self.output(503,{"error":"Offline renderer not configured"})
+                return self.respond(200,render.generate(PRIVATE,synthesize(text)),"video/mp4")
             if self.path=="/transcribe":
                 encoded=data.get("audio")
                 if not isinstance(encoded,str): return self.output(400,{"error":"Audio required"})
