@@ -10,7 +10,7 @@ HOSTS=("127.0.0.1:8765","localhost:8765")
 LOCK=threading.Lock()
 AVATAR_STATES=("idle","listening","thinking","speaking")
 def avatar_clips():
-    return {state:[i for i in range(1,4) if (PRIVATE/f"tess-{state}-{i}.mp4").is_file()] for state in AVATAR_STATES}
+    return {state:([0] if (PRIVATE/f"tess-{state}.mp4").is_file() else [])+[i for i in range(1,4) if (PRIVATE/f"tess-{state}-{i}.mp4").is_file()] for state in AVATAR_STATES}
 def db():
     PRIVATE.mkdir(exist_ok=True)
     c=sqlite3.connect(PRIVATE/"history.sqlite")
@@ -95,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=="/avatar.js": return self.respond(200,(ROOT/"avatar.js").read_bytes(),"text/javascript; charset=utf-8")
         for state,indices in avatar_clips().items():
             for i in indices:
-                if self.path==f"/avatar/{state}/{i}": return self.video(PRIVATE/f"tess-{state}-{i}.mp4")
+                if self.path==f"/avatar/{state}/{i}": return self.video(PRIVATE/(f"tess-{state}-{i}.mp4" if i else f"tess-{state}.mp4"))
         routes={"/":(ROOT/"ui.html","text/html; charset=utf-8"),"/portrait":(PRIVATE/"tess-portrait.webp","image/webp"),"/reference":(PRIVATE/"tess-reference.wav","audio/wav")}
         if self.path in routes:
             p,mime=routes[self.path]
