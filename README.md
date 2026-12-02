@@ -10,8 +10,11 @@ Local Ollama chat with recent conversation history; editable persistent notes; o
 
 Optional personal ChatGPT sign-in uses a pinned official SDK, Windows DPAPI protected credentials, dynamic registration and an explicit provider choice. Cloud requests send the current message and optionally up to 18 prior ChatGPT turns when explicitly enabled. Local Ollama history and memory notes remain separate. No API-key fallback. This integration is experimental and has not yet been authenticated or tested on Windows. Use ChatGPT Settings > Usage to manage allowance and any additional credits.
 
+## Optional experimental features
+Local camera snapshots via an installed Ollama vision model; a separate Tailscale Serve identity-gated mobile text gateway; offline talking-video rendering using a separately installed SadTalker CPU environment; and a playback stop gate that suppresses late audio/video. None is a validated real-time video-call feature. See docs/experimental-video-mobile.md. No mobile endpoint is activated by installation.
+
 ## What is not implemented
-Live photorealistic lip sync, full-duplex speech interruption, remote mobile authentication, camera awareness, automatic updates, calendar/email tools and commercial sales deployment. See docs/acceptance.md and docs/remote-and-business.md. Do not expose the local HTTP server or Ollama port. Do not commit secrets or personal data. Only distribute assets and models with appropriate rights.
+Live photorealistic lip sync, full-duplex speech interruption or server-side cancellation, mobile audio/video calls, continuous camera awareness, automatic updates, calendar/email tools and commercial sales deployment. See docs/acceptance.md and docs/remote-and-business.md. Do not expose the local HTTP server or Ollama port. Do not commit secrets or personal data. Only distribute assets and models with appropriate rights.
 
 ## Checks
 Run python -m unittest discover -s tests -v, node --test chatgpt/adapter.test.mjs and node tests/check-ui.mjs. Mocked tests do not validate real inference, voice quality or GPU acceleration. Run python diagnostics.py for a nonsecret readiness report.
