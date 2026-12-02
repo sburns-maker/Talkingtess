@@ -1,0 +1,13 @@
+import fs from "node:fs";
+import vm from "node:vm";
+import assert from "node:assert/strict";
+const html=fs.readFileSync(new URL("../ui.html",import.meta.url),"utf8");
+const avatar=fs.readFileSync(new URL("../avatar.js",import.meta.url),"utf8");
+new vm.Script(avatar,{filename:"avatar.js"});
+const scripts=[...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)];
+for(const [i,m] of scripts.entries())new vm.Script(m[1],{filename:"ui-inline-"+i+".js"});
+assert.equal((html.match(/id="portrait"/g)||[]).length,1);
+assert.equal((html.match(/window\.createAvatar\(/g)||[]).length,1);
+assert.match(html,/avatar\.setClips\(s\.clips\)/);
+assert.doesNotMatch(html,/clips\.includes\(/);
+console.log("UI scripts parse and avatar controller is wired once (not a browser test).");
