@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 foreach ($cmd in @('git','node','npm.cmd')) { if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "Install $cmd first." } }
-node -e "if(Number(process.versions.node.split('.')[0])<22)process.exit(1)"
+node -e "const [a,b]=process.versions.node.split('.').map(Number);if(a<22||(a===22&&b<12))process.exit(1)"
 if ($LASTEXITCODE -ne 0) { throw 'Node 22.12+ required' }
 $pin='0a36fefeb913055c8c7a1a29b63d82b96b2e841a'
 $dest=Join-Path $PWD 'private/siwc-devkit'
