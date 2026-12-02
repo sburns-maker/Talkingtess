@@ -13,5 +13,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m py_compile app.py benchmark.py voice/local_voice.py
+      - run: python -m py_compile app.py avatar.py benchmark.py voice/local_voice.py voice/client.py voice/worker.py
+      - run: python -m unittest discover -s tests
+      - run: node --check avatar.js
       - run: node --test chatgpt/adapter.test.mjs
