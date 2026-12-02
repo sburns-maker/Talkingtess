@@ -58,7 +58,7 @@ def reply(text,provider="local",model=None,include_cloud_history=False):
 def voice_python():
     return ROOT/".venv-voice"/("Scripts/python.exe" if os.name=="nt" else "bin/python")
 def voice_ready():
-    return voice_python().is_file() and (PRIVATE/"tess-reference.wav").is_file()
+    return voice_python().is_file() and (PRIVATE/"tess-reference.wav").is_file() and (PRIVATE/"voice-ready.json").is_file()
 AUDIO = Worker(voice_python(), ROOT/"voice/worker.py")
 def synthesize(text):
     if not voice_ready(): raise RuntimeError("Voice not configured")
@@ -67,7 +67,7 @@ def synthesize(text):
         AUDIO.request({"op":"speak","reference":str(PRIVATE/"tess-reference.wav"),"output":str(out),"text":text})
         return out.read_bytes()
 def transcribe(encoded):
-    if not voice_python().is_file(): raise RuntimeError("Audio dependencies not installed")
+    if not voice_ready(): raise RuntimeError("Audio preflight has not passed")
     raw=base64.b64decode(encoded,validate=True)
     if not 0<len(raw)<=8*1024*1024: raise ValueError("Invalid audio size")
     with tempfile.TemporaryDirectory() as tmp:
@@ -129,7 +129,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/motion/"):
             p=avatar.clip(PRIVATE,self.path.removeprefix("/motion/"))
             if p is not None: return self.video(p)
-        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips(),"chatgpt":cloud_ready(),"render":render.configured(PRIVATE),"vision_model":vision.MODEL})
+        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_ready(),"clips":avatar_clips(),"chatgpt":cloud_ready(),"render":render.configured(PRIVATE),"vision_model":vision.MODEL,"application":"TalkingTess"})
         if self.path=="/memory": return self.output(200,memory.list_notes(PRIVATE))
         if self.path=="/history": return self.output(200,history())
         if self.path=="/history/chatgpt": return self.output(200,history("chatgpt"))
