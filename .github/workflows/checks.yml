@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: python -m py_compile app.py avatar.py memory.py diagnostics.py import_assets.py benchmark.py voice/local_voice.py voice/client.py voice/worker.py vision.py mobile.py render.py
+      - run: python -m py_compile app.py avatar.py memory.py diagnostics.py import_assets.py preflight.py benchmark.py voice/local_voice.py voice/client.py voice/worker.py vision.py mobile.py render.py
       - run: python -m unittest discover -s tests -v
       - run: node --check avatar.js
       - run: node --check camera.js
