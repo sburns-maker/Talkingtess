@@ -1,6 +1,7 @@
 """Local-only Talkingtess runtime. No paid API calls."""
 import json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, urllib.request, base64, binascii
 from voice.client import Worker
+import avatar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT=pathlib.Path(__file__).resolve().parent
 PRIVATE=ROOT/"private"
@@ -99,7 +100,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in routes:
             p,mime=routes[self.path]
             if p.is_file(): return self.respond(200,p.read_bytes(),mime)
-        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips()})
+        if self.path.startswith("/motion/"):
+            p=avatar.clip(PRIVATE,self.path.removeprefix("/motion/"))
+            if p is not None: return self.respond(200,p.read_bytes(),"video/mp4")
+        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":list(avatar.assets(PRIVATE)),"clips":avatar_clips()})
         if self.path=="/history": return self.output(200,history())
         return self.output(404,{"error":"Not found"})
     def do_POST(self):
