@@ -49,4 +49,14 @@ class LocalRuntimeTests(unittest.TestCase):
         self.assertIsNone(avatar.clip(self.private,"../secret"))
         self.assertIsNone(avatar.clip(self.private,"speaking"))
         self.assertIn("idle",self.request("/status")["clips"])
+    def test_numbered_clip_range(self):
+        (self.private/"tess-idle-1.mp4").write_bytes(b"0123456789")
+        self.assertIn(1,self.request("/status")["clips"]["idle"])
+        req=urllib.request.Request(self.base+"/avatar/idle/1",headers={"Host":"127.0.0.1:8765","Range":"bytes=2-4"})
+        with urllib.request.urlopen(req,timeout=5) as r:
+            self.assertEqual(r.status,206)
+            self.assertEqual(r.read(),b"234")
+        req=urllib.request.Request(self.base+"/avatar/idle/1",headers={"Host":"127.0.0.1:8765","Range":"bytes=20-"})
+        with self.assertRaises(urllib.error.HTTPError) as e: urllib.request.urlopen(req,timeout=5)
+        self.assertEqual(e.exception.code,416)
 if __name__=="__main__": unittest.main()
