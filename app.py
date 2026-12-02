@@ -1,4 +1,5 @@
 """Local Talkingtess runtime; optional personal ChatGPT plan provider."""
+from contextlib import contextmanager
 import json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, urllib.request, base64, binascii
 from voice.client import Worker
 import avatar, memory, shutil
@@ -11,12 +12,17 @@ LOCK=threading.Lock()
 AVATAR_STATES=("idle","listening","thinking","speaking")
 def avatar_clips():
     return {state:([0] if (PRIVATE/f"tess-{state}.mp4").is_file() else [])+[i for i in range(1,4) if (PRIVATE/f"tess-{state}-{i}.mp4").is_file()] for state in AVATAR_STATES}
+@contextmanager
 def db(provider="local"):
     if provider not in ("local","chatgpt"): raise ValueError("Unknown provider")
     PRIVATE.mkdir(exist_ok=True)
     c=sqlite3.connect(PRIVATE/("history.sqlite" if provider=="local" else "cloud-history.sqlite"))
-    c.execute("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, role TEXT, content TEXT)")
-    return c
+    try:
+        with c:
+            c.execute("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, role TEXT, content TEXT)")
+            yield c
+    finally:
+        c.close()
 def history(provider="local"):
     with db(provider) as c:
         return [{"role":r,"content":t} for r,t in reversed(c.execute("SELECT role,content FROM messages ORDER BY id DESC LIMIT 20").fetchall())]
