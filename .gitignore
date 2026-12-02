@@ -16,3 +16,5 @@ __pycache__/
 .venv-voice/
 *.sqlite-wal
 *.sqlite-shm
+
+*.mp4
