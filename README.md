@@ -1,24 +1,17 @@
 # TalkingTess
 
-Local-first personal AI assistant. No paid API required for the local runtime.
+Experimental local-first personal audiovisual assistant. Local inference has no per-call service fees. Not a production-ready release.
 
-## Windows quick start
-Install Python 3.11 (with launcher) and Ollama from their official sites. Download or clone this repository, then double-click install.cmd. Setup pulls the configured local model, runs an inference benchmark, and offers optional local voice dependencies. First downloads require internet and disk space. Use start.ps1 for subsequent launches (PowerShell). Open http://127.0.0.1:8765.
+## Windows guided setup
+Download the repository and the authorized TalkingTess-local-assets.zip separately; place the ZIP next to install.cmd. Double-click install.cmd. The script offers to install missing Python 3.11 and Ollama prerequisites with Windows Package Manager, imports the assets if present, downloads the local model, runs mocked regression checks and a real local inference benchmark, then offers optional speech and ChatGPT setup. A restart or manual prerequisite installation may be needed. Use start.ps1 for subsequent launches. The optional ChatGPT SDK needs Git and Node 22.12+. Review SDK licensing and plan usage before connecting. Do not enable extra credit spending unless you intend it.
 
-Put the canonical portrait at private/tess-portrait.webp and approved reference audio at private/tess-reference.wav. These files are deliberately ignored by Git. See docs/voice.md. Speech synthesis is CPU-first and keeps the model loaded in a worker after the first request; it is experimental, not real-time. Voice weights may download at first use.
+## Implemented features
+Local Ollama chat with recent conversation history; editable persistent notes; original portraits and voice reference; experimental local CPU speech synthesis and microphone transcription; persistent audio worker; optional automatic transcript submission; stopping audio at the start of a new turn; optional muted avatar motion clips (idle/listening/thinking/speaking, up to four per state). Missing clips fall back to still portrait motion. Clips are not synchronized lip motion. All local storage is unencrypted; keep it on a private Windows account. Server binds to loopback only.
 
-## Features and limits
-- Local model chat and recent conversation context, persisted in unencrypted local SQLite; clear history via UI.
-- Original portrait and reference audio playback, optional locally synthesized replies.
-- Loopback-only HTTP server with Host and Origin checks. Not suitable for public exposure or shared machines. No remote access yet.
-- ChatGPT plan provider adapter exists, but official sign-in SDK and UI are NOT integrated. No paid fallback.
-- Push-to-record microphone input and local transcription, with transcript review before sending.
-- Optional muted motion clips for idle, listening, thinking and speaking; use private/tess-idle.mp4 or private/tess-idle-1.mp4 through -3.mp4, and equivalent names for other states. No generated lip synchronization. Missing clips fall back to portrait motion.
-- Live facial animation, streaming and mobile authentication are not implemented.
-- Windows and target AMD performance are not yet validated.
-- Use only assets with appropriate reproduction and distribution rights.
+Optional personal ChatGPT sign-in uses a pinned official SDK, Windows DPAPI protected credentials, dynamic registration and an explicit provider choice. Cloud requests send the current message only, not stored local conversation history or notes; no API-key fallback. This integration is experimental and has not yet been authenticated or tested on Windows. Use ChatGPT Settings > Usage to manage allowance and any additional credits.
 
-Run python -m unittest discover -s tests and node --test chatgpt/adapter.test.mjs for local mocked checks. No actual model inference is asserted by these tests.
+## What is not implemented
+Live photorealistic lip sync, full-duplex speech interruption, remote mobile authentication, camera awareness, automatic updates, calendar/email tools and commercial sales deployment. See docs/acceptance.md and docs/remote-and-business.md. Do not expose the local HTTP server or Ollama port. Do not commit secrets or personal data. Only distribute assets and models with appropriate rights.
 
-## Cost controls
-Local model and voice inference have no per-call service fees; hardware, storage, internet and power are separate. Keep API credentials and personal data out of Git. Do not expose the Ollama port.
+## Checks
+Run python -m unittest discover -s tests -v, node --test chatgpt/adapter.test.mjs and node tests/check-ui.mjs. Mocked tests do not validate real inference, voice quality or GPU acceleration. Run python diagnostics.py for a nonsecret readiness report.
