@@ -7,6 +7,9 @@ PRIVATE=ROOT/"private"
 MODEL=os.getenv("TESS_MODEL","qwen2.5:7b")
 HOSTS=("127.0.0.1:8765","localhost:8765")
 LOCK=threading.Lock()
+AVATAR_STATES=("idle","listening","thinking","speaking")
+def avatar_clips():
+    return {state:[i for i in range(1,4) if (PRIVATE/f"tess-{state}-{i}.mp4").is_file()] for state in AVATAR_STATES}
 def db():
     PRIVATE.mkdir(exist_ok=True)
     c=sqlite3.connect(PRIVATE/"history.sqlite")
@@ -57,13 +60,46 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(status,json.dumps(data).encode(),"application/json")
     def allowed(self):
         return self.headers.get("Host") in HOSTS and self.headers.get("Origin") in (None,*("http://"+h for h in HOSTS))
+    def video(self,p):
+        size=p.stat().st_size
+        if not 0<size<=64*1024*1024: return self.output(413,{"error":"Invalid video size"})
+        start,end=0,size-1
+        requested=self.headers.get("Range")
+        if requested:
+            try:
+                unit,span=requested.split("=",1)
+                a,b=span.split("-",1)
+                if unit!="bytes" or not (a or b): raise ValueError()
+                if a: start=int(a); end=min(int(b),size-1) if b else size-1
+                else: start=max(0,size-int(b))
+                if not 0<=start<=end<size: raise ValueError()
+            except ValueError:
+                self.send_response(416); self.send_header("Content-Range",f"bytes */{size}"); self.send_header("Content-Length","0"); self.end_headers(); return
+        self.send_response(206 if requested else 200)
+        self.send_header("Content-Type","video/mp4")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Accept-Ranges","bytes")
+        if requested: self.send_header("Content-Range",f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length",str(end-start+1)); self.end_headers()
+        with p.open("rb") as f:
+            f.seek(start); remaining=end-start+1
+            try:
+                while remaining:
+                    chunk=f.read(min(65536,remaining))
+                    if not chunk: break
+                    self.wfile.write(chunk); remaining-=len(chunk)
+            except (BrokenPipeError,ConnectionResetError): pass
     def do_GET(self):
         if not self.allowed(): return self.output(403,{"error":"Local access only"})
+        if self.path=="/avatar.js": return self.respond(200,(ROOT/"avatar.js").read_bytes(),"text/javascript; charset=utf-8")
+        for state,indices in avatar_clips().items():
+            for i in indices:
+                if self.path==f"/avatar/{state}/{i}": return self.video(PRIVATE/f"tess-{state}-{i}.mp4")
         routes={"/":(ROOT/"ui.html","text/html; charset=utf-8"),"/portrait":(PRIVATE/"tess-portrait.webp","image/webp"),"/reference":(PRIVATE/"tess-reference.wav","audio/wav")}
         if self.path in routes:
             p,mime=routes[self.path]
             if p.is_file(): return self.respond(200,p.read_bytes(),mime)
-        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file()})
+        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips()})
         if self.path=="/history": return self.output(200,history())
         return self.output(404,{"error":"Not found"})
     def do_POST(self):
