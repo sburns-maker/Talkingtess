@@ -1,5 +1,6 @@
 """Local-only Talkingtess runtime. No paid API calls."""
-import json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, urllib.request
+import json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, urllib.request, base64, binascii
+from voice.client import Worker
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT=pathlib.Path(__file__).resolve().parent
 PRIVATE=ROOT/"private"
@@ -28,12 +29,21 @@ def voice_python():
     return ROOT/".venv-voice"/("Scripts/python.exe" if os.name=="nt" else "bin/python")
 def voice_ready():
     return voice_python().is_file() and (PRIVATE/"tess-reference.wav").is_file()
+AUDIO = Worker(voice_python(), ROOT/"voice/worker.py")
 def synthesize(text):
     if not voice_ready(): raise RuntimeError("Voice not configured")
     with tempfile.TemporaryDirectory() as tmp:
         out=pathlib.Path(tmp)/"speech.wav"
-        subprocess.run([str(voice_python()),str(ROOT/"voice/local_voice.py"),"--reference",str(PRIVATE/"tess-reference.wav"),"--output",str(out),"--text",text],check=True,timeout=300,capture_output=True)
+        AUDIO.request({"op":"speak","reference":str(PRIVATE/"tess-reference.wav"),"output":str(out),"text":text})
         return out.read_bytes()
+def transcribe(encoded):
+    if not voice_python().is_file(): raise RuntimeError("Audio dependencies not installed")
+    raw=base64.b64decode(encoded,validate=True)
+    if not 0<len(raw)<=8*1024*1024: raise ValueError("Invalid audio size")
+    with tempfile.TemporaryDirectory() as tmp:
+        p=pathlib.Path(tmp)/"recording.webm"
+        p.write_bytes(raw)
+        return AUDIO.request({"op":"transcribe","input":str(p)})["text"]
 class Handler(BaseHTTPRequestHandler):
     def respond(self,status,data,mime):
         self.send_response(status)
@@ -53,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in routes:
             p,mime=routes[self.path]
             if p.is_file(): return self.respond(200,p.read_bytes(),mime)
-        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL})
+        if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file()})
         if self.path=="/history": return self.output(200,history())
         return self.output(404,{"error":"Not found"})
     def do_POST(self):
@@ -61,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type()!="application/json": return self.output(415,{"error":"JSON required"})
         try:
             n=int(self.headers.get("Content-Length","0"))
-            if not 0<n<=16384: raise ValueError()
+            if not 0<n<=(12*1024*1024 if self.path=="/transcribe" else 65536): raise ValueError()
             data=json.loads(self.rfile.read(n))
             if not isinstance(data,dict): raise ValueError()
             text=data.get("text","")
@@ -69,6 +79,10 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError): return self.output(400,{"error":"Invalid request"})
         if not LOCK.acquire(blocking=False): return self.output(409,{"error":"Another request is running"})
         try:
+            if self.path=="/transcribe":
+                encoded=data.get("audio")
+                if not isinstance(encoded,str): return self.output(400,{"error":"Audio required"})
+                return self.output(200,{"text":transcribe(encoded)})
             if self.path=="/clear":
                 with db() as c: c.execute("DELETE FROM messages")
                 return self.output(200,{"ok":True})
