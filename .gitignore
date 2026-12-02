@@ -18,3 +18,6 @@ __pycache__/
 *.sqlite-shm
 
 *.mp4
+
+TalkingTess-local-assets.zip
+node_modules/
