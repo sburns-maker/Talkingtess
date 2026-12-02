@@ -8,7 +8,7 @@ try {
         exit 0
     }
 } catch {}
-$server = Start-Process -FilePath 'python' -ArgumentList 'app.py' -WorkingDirectory $PSScriptRoot -PassThru -NoNewWindow
+$server = Start-Process -FilePath 'py' -ArgumentList '-3.11','app.py' -WorkingDirectory $PSScriptRoot -PassThru -NoNewWindow
 try {
     $ready = $false
     for ($i=0; $i -lt 30; $i++) {
