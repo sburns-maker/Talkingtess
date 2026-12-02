@@ -1,17 +1,22 @@
-# Talkingtess
+# TalkingTess
 
-Local-first audiovisual assistant. No paid API or external avatar service required by design. Initial milestone: local text conversation via Ollama. Voice cloning, animation and private memory are not yet implemented.
+Local-first personal AI assistant. No paid API required for the local runtime.
 
-## Run on Windows
-Install Python 3.11+ and Ollama from https://ollama.com/download. Start Ollama, then run `ollama pull qwen2.5:7b` (model download requires internet and disk space). Run `python app.py` and open http://127.0.0.1:8765. The launcher binds only to loopback. Do not expose it publicly. Remote access will require authenticated HTTPS access, not a raw port forward.
+## Windows quick start
+Install Python 3.11 (with launcher) and Ollama from their official sites. Download or clone this repository, then double-click install.cmd. Setup pulls the configured local model, runs an inference benchmark, and offers optional local voice dependencies. First downloads require internet and disk space. Use start.ps1 for subsequent launches (PowerShell). Open http://127.0.0.1:8765.
 
-Set TESS_MODEL to override the model. Hardware acceleration and latency must be tested on the target computer. No ChatGPT account credentials are required.
+Put the canonical portrait at private/tess-portrait.webp and approved reference audio at private/tess-reference.wav. These files are deliberately ignored by Git. See docs/voice.md. Speech synthesis is CPU-first and reloads the model for each request; it is experimental, not real-time. Voice weights may download at first use.
 
-## Roadmap
-1. Local text and latency benchmark.
-2. Local speech recognition and reference-conditioned voice synthesis, using authorized private assets.
-3. Facial animation backend benchmark on AMD or CPU.
-4. Authenticated private mobile interface and streaming.
-5. Opt-in editable memory.
+## Features and limits
+- Local model chat and recent conversation context, persisted in unencrypted local SQLite; clear history via UI.
+- Original portrait and reference audio playback, optional locally synthesized replies.
+- Loopback-only HTTP server with Host and Origin checks. Not suitable for public exposure or shared machines. No remote access yet.
+- ChatGPT plan provider adapter exists, but official sign-in SDK and UI are NOT integrated. No paid fallback.
+- Live facial animation, microphone transcription, streaming and mobile authentication are not implemented.
+- Windows and target AMD performance are not yet validated.
+- Use only assets with appropriate reproduction and distribution rights.
 
-Keep reference photos, voice samples, personal history and credentials out of this public repository. Do not upload assets to external providers without permission.
+Run python -m unittest discover -s tests and node --test chatgpt/adapter.test.mjs for local mocked checks. No actual model inference is asserted by these tests.
+
+## Cost controls
+Local model and voice inference have no per-call service fees; hardware, storage, internet and power are separate. Keep API credentials and personal data out of Git. Do not expose the Ollama port.
