@@ -8,13 +8,19 @@ class Worker:
         atexit.register(self.close)
     def close(self):
         if self.proc is not None:
-            self.proc.kill()
-            self.proc.wait()
+            proc = self.proc
             self.proc = None
+            try:
+                if proc.poll() is None: proc.kill()
+                proc.wait()
+            finally:
+                if proc.stdin: proc.stdin.close()
+                if proc.stdout: proc.stdout.close()
     def request(self, data, timeout=300):
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
-                self.proc = subprocess.Popen([self.python,self.script],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding="utf-8")
+                self.close()
+                self.proc = subprocess.Popen([self.python,"-X","utf8",self.script],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding="utf-8")
             proc=self.proc
             result=queue.Queue()
             try:
