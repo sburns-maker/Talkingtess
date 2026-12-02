@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+assets/
+private/
+models/
+*.sqlite*
+*.wav
+*.mp3
+*.webp
+*.jpg
+*.png
+__pycache__/
+.venv/
