@@ -1,4 +1,4 @@
-"""Local-only Talkingtess runtime. No paid API calls."""
+"""Local Talkingtess runtime; optional personal ChatGPT plan provider."""
 import json, os, pathlib, sqlite3, subprocess, sys, tempfile, threading, urllib.request, base64, binascii
 from voice.client import Worker
 import avatar, memory, shutil
@@ -11,13 +11,14 @@ LOCK=threading.Lock()
 AVATAR_STATES=("idle","listening","thinking","speaking")
 def avatar_clips():
     return {state:([0] if (PRIVATE/f"tess-{state}.mp4").is_file() else [])+[i for i in range(1,4) if (PRIVATE/f"tess-{state}-{i}.mp4").is_file()] for state in AVATAR_STATES}
-def db():
+def db(provider="local"):
+    if provider not in ("local","chatgpt"): raise ValueError("Unknown provider")
     PRIVATE.mkdir(exist_ok=True)
-    c=sqlite3.connect(PRIVATE/"history.sqlite")
+    c=sqlite3.connect(PRIVATE/("history.sqlite" if provider=="local" else "cloud-history.sqlite"))
     c.execute("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, role TEXT, content TEXT)")
     return c
-def history():
-    with db() as c:
+def history(provider="local"):
+    with db(provider) as c:
         return [{"role":r,"content":t} for r,t in reversed(c.execute("SELECT role,content FROM messages ORDER BY id DESC LIMIT 20").fetchall())]
 def cloud_ready():
     return os.name=="nt" and shutil.which("node") is not None and (PRIVATE/"siwc-devkit/packages/local/dist/index.js").is_file()
@@ -31,12 +32,13 @@ def cloud(op, **kwargs):
         return result["value"]
     except (subprocess.SubprocessError,ValueError,KeyError) as e:
         raise RuntimeError("ChatGPT connection unavailable") from e
-def reply(text,provider="local",model=None):
+def reply(text,provider="local",model=None,include_cloud_history=False):
     messages=[{"role":"system","content":"You are Tess, a warm, witty AI assistant. Be accurate and transparent about your capabilities. Do not invent real-world actions or personal memories. Keep spoken answers conversational and concise. "+memory.context(PRIVATE)}]+history()+[{"role":"user","content":text}]
     if provider=="chatgpt":
         # Explicit opt-in: only the current request, not existing history or memory.
         if not isinstance(model,str) or not model: raise ValueError("Choose a ChatGPT model")
-        answer=cloud("reply",model=model,messages=[{"role":"user","content":text}])["reply"]
+        prior=history("chatgpt")[-18:] if include_cloud_history is True else []
+        answer=cloud("reply",model=model,messages=prior+[{"role":"user","content":text}])["reply"]
     elif provider=="local":
         payload={"model":MODEL,"stream":False,"messages":messages,"options":{"num_predict":256}}
         req=urllib.request.Request("http://127.0.0.1:11434/api/chat",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
@@ -44,7 +46,7 @@ def reply(text,provider="local",model=None):
             answer=json.load(res)["message"]["content"]
     else: raise ValueError("Unknown provider")
     if not isinstance(answer,str) or not answer.strip(): raise ValueError("Empty reply")
-    with db() as c:
+    with db(provider) as c:
         c.executemany("INSERT INTO messages(role,content) VALUES (?,?)",[("user",text),("assistant",answer)])
     return answer
 def voice_python():
@@ -124,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=="/status": return self.output(200,{"voice":voice_ready(),"portrait":(PRIVATE/"tess-portrait.webp").is_file(),"reference":(PRIVATE/"tess-reference.wav").is_file(),"model":MODEL,"microphone":voice_python().is_file(),"clips":avatar_clips(),"chatgpt":cloud_ready()})
         if self.path=="/memory": return self.output(200,memory.list_notes(PRIVATE))
         if self.path=="/history": return self.output(200,history())
+        if self.path=="/history/chatgpt": return self.output(200,history("chatgpt"))
         return self.output(404,{"error":"Not found"})
     def do_POST(self):
         if not self.allowed(): return self.output(403,{"error":"Local access only"})
@@ -148,16 +151,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(encoded,str): return self.output(400,{"error":"Audio required"})
                 return self.output(200,{"text":transcribe(encoded)})
             if self.path=="/clear":
-                with db() as c: c.execute("DELETE FROM messages")
+                with db(data.get("provider","local")) as c: c.execute("DELETE FROM messages")
                 return self.output(200,{"ok":True})
-            if self.path=="/chat" and text.strip(): return self.output(200,{"reply":reply(text,data.get("provider","local"),data.get("model"))})
+            if self.path=="/chat" and text.strip(): return self.output(200,{"reply":reply(text,data.get("provider","local"),data.get("model"),data.get("include_cloud_history") is True)})
             if self.path=="/speak" and 0<len(text.strip())<=1000: return self.respond(200,synthesize(text),"audio/wav")
             return self.output(400,{"error":"Invalid operation"})
         except ValueError:
             return self.output(400,{"error":"Invalid input or configuration"})
         except RuntimeError as e:
             return self.output(503,{"error":str(e) if str(e).startswith("ChatGPT") else "Local engine unavailable or failed."})
-        except (OSError,KeyError,subprocess.SubprocessError):
+        except (OSError,KeyError,TypeError,subprocess.SubprocessError):
             return self.output(503,{"error":"Local engine unavailable or failed. Check installation and reference assets."})
         finally: LOCK.release()
 if __name__=="__main__":
