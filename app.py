@@ -35,7 +35,7 @@ def cloud(op, **kwargs):
 def reply(text,provider="local",model=None,include_cloud_history=False):
     messages=[{"role":"system","content":"You are Tess, a warm, witty AI assistant. Be accurate and transparent about your capabilities. Do not invent real-world actions or personal memories. Keep spoken answers conversational and concise. "+memory.context(PRIVATE)}]+history()+[{"role":"user","content":text}]
     if provider=="chatgpt":
-        # Explicit opt-in: only the current request, not existing history or memory.
+        # Never send local history or notes; prior cloud turns require explicit opt-in.
         if not isinstance(model,str) or not model: raise ValueError("Choose a ChatGPT model")
         prior=history("chatgpt")[-18:] if include_cloud_history is True else []
         answer=cloud("reply",model=model,messages=prior+[{"role":"user","content":text}])["reply"]
