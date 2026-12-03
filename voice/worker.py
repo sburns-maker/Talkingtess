@@ -8,7 +8,7 @@ def execute(req):
         from chatterbox.tts import ChatterboxTTS
         if tts is None: tts = ChatterboxTTS.from_pretrained(device="cpu")
         audio = tts.generate(req["text"], audio_prompt_path=req["reference"])
-        torchaudio.save(req["output"], audio.cpu(), tts.sr)
+        torchaudio.save(req["output"], audio.cpu(), tts.sr, encoding="PCM_S", bits_per_sample=16)
         return {}
     if req["op"] == "transcribe":
         from faster_whisper import WhisperModel
