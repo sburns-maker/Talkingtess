@@ -71,13 +71,14 @@ class TessSpeechController(
                 val engine = tts ?: return@post
                 try {
                     engine.language = Locale.US
-                    selectNaturalFemaleVoice(engine)
+                    engine.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     engine.setPitch(1.04f)
                     engine.setSpeechRate(0.98f)
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             if (utteranceId == pendingUtteranceId && pendingWavCallback == null) {
                                 mainHandler.post {
+                                    if (utteranceId != pendingUtteranceId) return@post
                                     isSpeaking = true
                                     speakingStartMs = System.currentTimeMillis()
                                     usingMediaPlayer = false
@@ -93,13 +94,13 @@ class TessSpeechController(
                                 pendingWavCallback = null
                                 mainHandler.post { cb(f) }
                             } else if (utteranceId == pendingUtteranceId) {
-                                mainHandler.post { finishSpeaking() }
+                                mainHandler.post { if (utteranceId == pendingUtteranceId) finishSpeaking() }
                             }
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            mainHandler.post { finishSpeaking() }
+                            mainHandler.post { if (utteranceId == pendingUtteranceId) finishSpeaking() }
                         }
                     })
                     ttsReady = true
@@ -242,28 +243,7 @@ class TessSpeechController(
                 return@post
             }
 
-            val outFile = File(context.cacheDir, "tess_tts_${System.currentTimeMillis()}.wav")
-            activeTempFile = outFile
-            val uid = UUID.randomUUID().toString()
-            pendingUtteranceId = uid
-            pendingWavCallback = { wavFile ->
-                if (wavFile.isFile && wavFile.length() > 44) {
-                    val bytes = runCatching { wavFile.readBytes() }.getOrNull()
-                    if (bytes != null) {
-                        playWavBytes(clean, bytes)
-                    } else {
-                        speakDirectTts(clean)
-                    }
-                } else {
-                    speakDirectTts(clean)
-                }
-            }
-
-            val result = engine.synthesizeToFile(clean, Bundle(), outFile, uid)
-            if (result != TextToSpeech.SUCCESS) {
-                pendingWavCallback = null
-                speakDirectTts(clean)
-            }
+            speakDirectTts(clean)
         }
     }
 
@@ -273,7 +253,11 @@ class TessSpeechController(
         pendingUtteranceId = uid
         pendingWavCallback = null
         lipSync.prepareUtterance(clean)
-        engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, uid)
+        val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1f) }
+        if (engine.speak(clean, TextToSpeech.QUEUE_FLUSH, params, uid) != TextToSpeech.SUCCESS) {
+            Log.e(TAG, "Direct TTS rejected utterance")
+            finishSpeaking()
+        }
     }
 
     private fun playWavBytes(text: String, wavBytes: ByteArray) {
@@ -288,7 +272,7 @@ class TessSpeechController(
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
@@ -329,7 +313,11 @@ class TessSpeechController(
     }
 
     fun stopSpeaking() {
-        mainHandler.post {
+        if (Looper.myLooper() == Looper.getMainLooper()) stopSpeakingNow()
+        else mainHandler.post { stopSpeakingNow() }
+    }
+
+    private fun stopSpeakingNow() {
             pendingWavCallback = null
             pendingUtteranceId = null
             isSpeaking = false
@@ -337,11 +325,12 @@ class TessSpeechController(
             lipSync.stop()
             runCatching { tts?.stop() }
             releaseMediaPlayer()
-        }
     }
 
     private fun finishSpeaking() {
-        if (!isSpeaking && !usingMediaPlayer) return
+        if (!isSpeaking && !usingMediaPlayer && pendingUtteranceId == null) return
+        pendingUtteranceId = null
+        pendingWavCallback = null
         isSpeaking = false
         usingMediaPlayer = false
         lipSync.stop()
