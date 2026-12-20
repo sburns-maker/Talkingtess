@@ -1,9 +1,16 @@
 package com.talkingtess.avatar.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -22,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -77,19 +85,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.talkingtess.avatar.CallUiState
 import com.talkingtess.avatar.R
 import com.talkingtess.avatar.TessViewModel
 import com.talkingtess.avatar.animation.ConversationPhase
 import com.talkingtess.avatar.animation.Emotion
+import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.renderer.AvatarSessionGuard
@@ -129,15 +143,40 @@ fun VideoCallScreen(
             },
         )
     }
-    var diagnosticMode by remember { mutableStateOf("OpenGL empty") }
+    var diagnosticMode by remember { mutableStateOf("OpenGL model") }
     var avatarEnabled by remember { mutableStateOf(false) }
     var avatarReady by remember { mutableStateOf(false) }
     var avatarMessage by remember {
         mutableStateOf(
-            if (avatarGuard.wasInterrupted) "Previous 3D session interrupted. Last checkpoint: " + context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE).getString("last_stage", "No checkpoint recorded")
-            else null
+            if (avatarGuard.wasInterrupted) {
+                "Previous 3D session interrupted. Last checkpoint: ${TessDiagnostics.lastStage()}"
+            } else {
+                null
+            }
         )
     }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    // Gentle alive breathing/speaking motion for Portrait fallback mode
+    val portraitTransition = rememberInfiniteTransition(label = "portraitLife")
+    val portraitBreath by portraitTransition.animateFloat(
+        initialValue = 1.000f,
+        targetValue = 1.012f,
+        animationSpec = infiniteRepeatable(tween(3800, easing = LinearEasing), RepeatMode.Reverse),
+        label = "portraitBreath",
+    )
+    val portraitTalk by portraitTransition.animateFloat(
+        initialValue = 1.000f,
+        targetValue = if (uiState.phase == ConversationPhase.SPEAKING) 1.010f else 1.000f,
+        animationSpec = infiniteRepeatable(tween(240, easing = LinearEasing), RepeatMode.Reverse),
+        label = "portraitTalk",
+    )
+    val portraitSway by portraitTransition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(tween(6400, easing = LinearEasing), RepeatMode.Reverse),
+        label = "portraitSway",
+    )
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF10151C))) {
         // 1. Realistic Sunlit Home-Study Bokeh Video-Call Backdrop
@@ -162,18 +201,25 @@ fun VideoCallScreen(
                 )
         )
 
-        // Canonical still portrait from the packaged avatar showcase, not a GPU renderer.
-        // Keep it visible while the optional native surface warms up.
+        // Canonical Google-Flow-quality fallback portrait, kept visible until the 3D surface renders its first frame.
         if (!avatarReady) {
+            val motionFactor = if (uiState.settings.reducedMotion) 0f else 1f
             Image(
                 painter = painterResource(R.drawable.tess_safe_portrait),
                 contentDescription = "Tess portrait",
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val s = 1f + ((portraitBreath * portraitTalk) - 1f) * motionFactor
+                        scaleX = s
+                        scaleY = s
+                        rotationZ = portraitSway * motionFactor
+                    },
             )
         }
         if (avatarEnabled) {
-            val filamentRenderer = remember(context) {
+            val filamentRenderer = remember(context, diagnosticMode) {
                 TessFilamentRenderer(
                     context = context,
                     diagnosticMode = diagnosticMode,
@@ -188,8 +234,28 @@ fun VideoCallScreen(
                     },
                 )
             }
-            DisposableEffect(filamentRenderer) {
+            DisposableEffect(filamentRenderer, lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_STOP -> {
+                            filamentRenderer.onAppBackgrounded()
+                            avatarGuard.suspendForBackground()
+                        }
+                        Lifecycle.Event.ON_START -> {
+                            if (avatarGuard.resumeFromBackground()) {
+                                filamentRenderer.onAppForegrounded()
+                            } else {
+                                avatarMessage = "Portrait recovery active — tap Enable 3D avatar to resume."
+                                avatarReady = false
+                                avatarEnabled = false
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
                     avatarGuard.finish(filamentRenderer.detach())
                 }
             }
@@ -215,7 +281,7 @@ fun VideoCallScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         )
 
-        // 4. Bottom Overlay Stack (Error Banner + Expression Tray + Live Captions + Text Composer + Call Controls)
+        // 4. Bottom Overlay Stack (Avatar Mode Pill + Error Banner + Expression Tray + Live Captions + Text Composer + Call Controls)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -226,13 +292,6 @@ fun VideoCallScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (!avatarEnabled) {
-                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("OpenGL empty", "Vulkan empty", "OpenGL model", "Vulkan model").forEach { mode ->
-                        FilterChip(selected = diagnosticMode == mode, onClick = { diagnosticMode = mode }, label = { Text(mode) })
-                    }
-                }
-            }
             // A GPU failure must never take away the chat/voice controls.
             Row(
                 modifier = Modifier
@@ -252,7 +311,7 @@ fun VideoCallScreen(
                         avatarReady = false
                         avatarEnabled = false
                     } else if (avatarGuard.begin()) {
-                        context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE).edit().putString("last_stage", "Requested $diagnosticMode").commit()
+                        TessDiagnostics.checkpoint("Requested $diagnosticMode")
                         avatarMessage = null
                         avatarReady = false
                         avatarEnabled = true
@@ -442,8 +501,13 @@ fun VideoCallScreen(
         ) {
             SettingsSheet(
                 state = uiState,
+                diagnosticMode = diagnosticMode,
+                avatarEnabled = avatarEnabled,
+                ttsStatus = viewModel.ttsStatusSummary(),
+                onSelectDiagnosticMode = { diagnosticMode = it },
                 onSaveSettings = { viewModel.updateSettings(it) },
                 onTestConnection = { viewModel.testBackendConnection() },
+                onTestVoice = { viewModel.testVoice() },
             )
         }
     }
@@ -787,10 +851,17 @@ private fun MemoryAndHistorySheet(
 @Composable
 private fun SettingsSheet(
     state: CallUiState,
+    diagnosticMode: String,
+    avatarEnabled: Boolean,
+    ttsStatus: String,
+    onSelectDiagnosticMode: (String) -> Unit,
     onSaveSettings: (CompanionSettings) -> Unit,
     onTestConnection: () -> Unit,
+    onTestVoice: () -> Unit,
 ) {
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
+    val diagLogs by TessDiagnostics.logFlow.collectAsState()
+    var copiedNotice by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -872,10 +943,25 @@ private fun SettingsSheet(
 
         HorizontalDivider(color = GlassBorder)
         val context = LocalContext.current
-        Text("Last 3D checkpoint: " + context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE).getString("last_stage", "None"), color = TextSecondary)
-        OutlinedButton(onClick = {
-            runCatching { context.startActivity(android.content.Intent("com.android.settings.TTS_SETTINGS")) }
-        }) { Text("Android voice settings") }
+        Text("Voice & Speech Diagnostics", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Text("TTS status: $ttsStatus", fontSize = 12.sp, color = TextSecondary)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = onTestVoice,
+                colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF0E1D21)),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Test Voice")
+            }
+            OutlinedButton(
+                onClick = {
+                    runCatching { context.startActivity(android.content.Intent("com.android.settings.TTS_SETTINGS")) }
+                },
+                modifier = Modifier.weight(1.2f),
+            ) {
+                Text("Voice Settings", color = TextPrimary)
+            }
+        }
 
         SettingSwitchRow("Speak replies aloud", draft.speakReplies) {
             draft = draft.copy(speakReplies = it); onSaveSettings(draft)
@@ -891,6 +977,67 @@ private fun SettingsSheet(
         }
         SettingSwitchRow("Reduced head & posture motion", draft.reducedMotion) {
             draft = draft.copy(reducedMotion = it); onSaveSettings(draft)
+        }
+
+        HorizontalDivider(color = GlassBorder)
+        Text("3D Renderer & Diagnostics", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Text("Last 3D checkpoint: ${TessDiagnostics.lastStage()}", fontSize = 12.sp, color = TextSecondary)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf("OpenGL model", "Vulkan model", "OpenGL empty", "Vulkan empty").forEach { mode ->
+                FilterChip(
+                    selected = diagnosticMode == mode,
+                    enabled = !avatarEnabled,
+                    onClick = { onSelectDiagnosticMode(mode) },
+                    label = { Text(mode, fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AccentTeal.copy(alpha = 0.25f),
+                        selectedLabelColor = AccentTeal,
+                        labelColor = TextPrimary,
+                    ),
+                )
+            }
+        }
+        if (avatarEnabled) {
+            Text("Switch to Portrait mode to change renderer backend.", fontSize = 11.sp, color = TextSecondary)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 180.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF0E141C))
+                .border(1.dp, GlassBorder, RoundedCornerShape(10.dp))
+                .padding(8.dp)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = if (diagLogs.isEmpty()) "No diagnostic events yet." else diagLogs.takeLast(30).joinToString("\n"),
+                color = TextSecondary,
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("TalkingTess Diagnostics", TessDiagnostics.formattedText()))
+                    copiedNotice = true
+                },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(if (copiedNotice) "Copied!" else "Copy Diagnostics", color = TextPrimary, fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = { TessDiagnostics.clear(); copiedNotice = false },
+                modifier = Modifier.weight(0.7f),
+            ) {
+                Text("Clear", color = AccentRose, fontSize = 12.sp)
+            }
         }
         Spacer(Modifier.height(14.dp))
     }

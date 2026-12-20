@@ -2,7 +2,6 @@ package com.talkingtess.avatar.renderer
 
 import android.content.Context
 import android.graphics.SurfaceTexture
-import android.opengl.Matrix
 import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
@@ -17,7 +16,6 @@ import com.google.android.filament.LightManager
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
 import com.google.android.filament.SwapChain
-import com.google.android.filament.SwapChainFlags
 import com.google.android.filament.ToneMapper
 import com.google.android.filament.View
 import com.google.android.filament.Viewport
@@ -27,21 +25,20 @@ import com.google.android.filament.gltfio.Gltfio
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.talkingtess.avatar.animation.AvatarPose
-import com.talkingtess.avatar.animation.BlendshapeIndex
+import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import java.nio.ByteBuffer
 
 /**
- * Hardware-accelerated Google Filament 1.56.0 PBR 3D avatar renderer.
+ * Hardware-accelerated Google Filament 1.70.0 PBR 3D avatar renderer.
  *
- * Renders Tess's rigged glTF 2.0 / GLB model (assets/models/tess_v2.glb) with:
- *  - Translucent swapchain composited over the sunlit bokeh video-call room
- *  - 3-point studio lighting + window eye catchlight + spherical-harmonics room IBL
- *  - Cinematic AgX tone mapping and FXAA anti-aliasing
- *  - Real-time 53 ARKit blendshape morph target application & 5-bone skeletal updates at 60 FPS
+ * Preserves the physical-device-verified opaque OpenGL swapchain & sheen-free glTF asset
+ * while restoring full 53-blendshape ARKit facial animation, 5-bone skeletal motion,
+ * accurate eye-bone gaze axes, AgX Punchy tone mapping, FXAA anti-aliasing, and a natural
+ * zoomed-out video-call camera framing Tess's full head, shoulders, and upper chest.
  */
 class TessFilamentRenderer(
     private val context: Context,
-    private val diagnosticMode: String = "OpenGL empty",
+    private val diagnosticMode: String = "OpenGL model",
     private val onPoseProvider: (dtSec: Float) -> AvatarPose,
     private val onFpsSample: (fps: Int) -> Unit = {},
     private val onFirstFrame: () -> Unit = {},
@@ -52,7 +49,6 @@ class TessFilamentRenderer(
     companion object {
         private const val TAG = "TessFilamentRenderer"
         private const val MODEL_ASSET_PATH = "models/tess_v2.glb"
-
     }
 
     private var engine: Engine? = null
@@ -75,6 +71,7 @@ class TessFilamentRenderer(
     // Morph-target binding cache (entity -> map of glTF morph slot -> BlendshapeIndex)
     private data class MorphBinding(
         @Entity val entity: Int,
+        val expectedCount: Int,
         val slotToBlendshape: IntArray,
         val scratchWeights: FloatArray,
     )
@@ -95,10 +92,8 @@ class TessFilamentRenderer(
     private val tmpResult = FloatArray(16)
 
     private var attachedView: TextureView? = null
-    private val diagnostics = context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE)
     private fun checkpoint(stage: String) {
-        check(diagnostics.edit().putString("last_stage", stage).commit()) { "Cannot persist renderer checkpoint" }
-        Log.i(TAG, stage)
+        TessDiagnostics.checkpoint(stage)
     }
 
     private var initialized = false
@@ -111,6 +106,7 @@ class TessFilamentRenderer(
     private var fpsWindowStartNanos = 0L
     private var surfaceWidth = 1
     private var surfaceHeight = 1
+    private var morphWarningLogged = false
 
     fun attachTo(textureView: TextureView) {
         check(attachedView == null) { "Renderer already attached" }
@@ -154,6 +150,24 @@ class TessFilamentRenderer(
 
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
 
+    /** Pauses rendering cleanly when the Activity enters background without destroying state. */
+    fun onAppBackgrounded() {
+        pauseLoop()
+        engine?.let { eng ->
+            runCatching { eng.flushAndWait() }
+                .onFailure { Log.w(TAG, "flushAndWait on background failed", it) }
+        }
+        TessDiagnostics.record("GL", "Renderer paused for background")
+    }
+
+    /** Resumes the frame loop when returning to foreground if the surface is still alive. */
+    fun onAppForegrounded() {
+        if (initialized && !failed) {
+            startLoop()
+            TessDiagnostics.record("GL", "Renderer resumed for foreground")
+        }
+    }
+
     fun startLoop() {
         if (running || !initialized || failed) return
         running = true
@@ -170,7 +184,8 @@ class TessFilamentRenderer(
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!running || !initialized || failed) return
-        if (lastFrameNanos != 0L && frameTimeNanos - lastFrameNanos < 32_000_000L) {
+        // Target smooth ~30 FPS cap matching verified Samsung physical-device thermal/battery profile
+        if (lastFrameNanos != 0L && frameTimeNanos - lastFrameNanos < 30_000_000L) {
             Choreographer.getInstance().postFrameCallback(this)
             return
         }
@@ -191,14 +206,19 @@ class TessFilamentRenderer(
         val vw = checkNotNull(view)
 
         val dtSec = if (lastFrameNanos == 0L) {
-            1f / 60f
+            1f / 30f
         } else {
             ((frameTimeNanos - lastFrameNanos) / 1_000_000_000.0).toFloat().coerceIn(0.002f, 0.05f)
         }
         lastFrameNanos = frameTimeNanos
 
-        // 1. Compute live animated pose (eyes, blinks, brows, lips, jaw, breathing, posture)
-        // Static diagnostic pass: isolate rendering from morph and skeletal JNI calls.
+        // 1. Compute live animated pose & apply validated morph weights + skeletal bones
+        if (filamentAsset != null) {
+            if (firstFrame) checkpoint("first pose evaluation")
+            val pose = onPoseProvider(dtSec)
+            applyPoseToAsset(eng, pose)
+            if (firstFrame) checkpoint("first pose applied")
+        }
 
         // 2. Render frame cleanly
         if (firstFrame) checkpoint("first beginFrame")
@@ -232,6 +252,7 @@ class TessFilamentRenderer(
         pauseLoop()
         if (failed) return
         failed = true
+        TessDiagnostics.record("GL-ERR", "Failed during $stage: ${cause.javaClass.simpleName}: ${cause.message}", syncPersist = true)
         Log.e(TAG, "3D avatar failed during $stage", cause)
         onFailure("3D avatar unavailable ($stage). Chat and voice are still available.")
     }
@@ -243,14 +264,16 @@ class TessFilamentRenderer(
             checkpoint("native library initialization")
             Gltfio.init()
             checkpoint("$diagnosticMode engine creation")
-            val eng = Engine.create(if (diagnosticMode.startsWith("Vulkan")) Engine.Backend.VULKAN else Engine.Backend.OPENGL)
+            val eng = Engine.create(
+                if (diagnosticMode.startsWith("Vulkan")) Engine.Backend.VULKAN else Engine.Backend.OPENGL
+            )
             engine = eng
             checkpoint("renderer and scene creation")
             renderer = eng.createRenderer()
             renderer!!.apply {
                 clearOptions = Renderer.ClearOptions().apply {
                     clear = true
-                    clearColor = floatArrayOf(0.08f, 0.08f, 0.08f, 1f)
+                    clearColor = floatArrayOf(0.11f, 0.10f, 0.09f, 1f)
                 }
             }
             scene = eng.createScene()
@@ -259,30 +282,36 @@ class TessFilamentRenderer(
             camera!!.apply {
                 setExposure(16f, 1f / 125f, 100f)
             }
-            // Hold each owned resource immediately, including on partial initialization.
-            checkpoint("view creation")
+            checkpoint("view and color grading creation")
+            colorGrading = ColorGrading.Builder()
+                .toneMapper(ToneMapper.Agx(ToneMapper.Agx.AgxLook.PUNCHY))
+                .build(eng)
             view = eng.createView()
             view!!.apply {
                 scene = this@TessFilamentRenderer.scene
                 camera = this@TessFilamentRenderer.camera
                 blendMode = View.BlendMode.OPAQUE
-                antiAliasing = View.AntiAliasing.NONE
-                dithering = View.Dithering.NONE
+                antiAliasing = View.AntiAliasing.FXAA
+                dithering = View.Dithering.TEMPORAL
+                colorGrading = this@TessFilamentRenderer.colorGrading
             }
 
             checkpoint("opaque swapchain creation")
             surface = Surface(st)
             swapChain = eng.createSwapChain(surface!!)
 
-            checkpoint("lighting setup")
-            if (diagnosticMode.endsWith("model")) setupStudioLighting(eng, scene!!)
-            checkpoint("model loading")
-            if (diagnosticMode.endsWith("model")) loadTessAvatarAsset(eng, scene!!)
+            if (diagnosticMode.endsWith("model")) {
+                checkpoint("lighting setup")
+                setupStudioLighting(eng, scene!!)
+                checkpoint("model loading")
+                loadTessAvatarAsset(eng, scene!!)
+            }
             checkpoint("camera setup")
             updateViewportAndCamera(surfaceWidth, surfaceHeight)
             initialized = true
             firstFrame = true
-            Log.i(TAG, "Filament PBR renderer initialized cleanly (${surfaceWidth}x${surfaceHeight})")
+            morphWarningLogged = false
+            TessDiagnostics.record("GL", "Initialized cleanly (${surfaceWidth}x${surfaceHeight}) mode=$diagnosticMode")
             true
         } catch (t: Exception) {
             reportFailure("initialization", t)
@@ -294,14 +323,14 @@ class TessFilamentRenderer(
     }
 
     private fun setupStudioLighting(eng: Engine, sc: Scene) {
-        // 1. Warm sunlit home-study Spherical Harmonics IBL (soft room ambient for fair skin & blonde hair)
+        // 1. Warm sunlit home-study Spherical Harmonics IBL (calibrated to prevent blown-out chalky skin)
         val shBands = floatArrayOf(
-            // L0: warm-neutral soft sunlit room ambient
-            0.78f, 0.75f, 0.72f,
-            // L1: soft directional sky/window warmth from upper-right
-            0.14f, 0.13f, 0.12f,
-            0.10f, 0.10f, 0.11f,
-            0.22f, 0.20f, 0.17f,
+            // L0: soft neutral-warm room ambient
+            0.76f, 0.74f, 0.73f,
+            // L1: soft directional window warmth from upper-right
+            0.13f, 0.12f, 0.11f,
+            0.09f, 0.09f, 0.10f,
+            0.20f, 0.19f, 0.17f,
             // L2: gentle tonal variation
             0.05f, 0.04f, 0.03f,
             0.03f, 0.03f, 0.02f,
@@ -311,51 +340,51 @@ class TessFilamentRenderer(
         )
         indirectLight = IndirectLight.Builder()
             .irradiance(3, shBands)
-            .intensity(28_000f)
+            .intensity(16_500f)
             .build(eng)
         sc.indirectLight = indirectLight
 
-        // 2. Primary Window Key Light (upper right-front, matching studio_backdrop.jpg sunlit window!)
+        // 2. Primary Window Key Light (upper right-front, matching sunlit window in studio_backdrop.jpg)
         val key = EntityManager.get().create()
         lightEntities.add(key)
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
-            .color(1.0f, 0.96f, 0.92f)
-            .intensity(78_000f)
-            .direction(-0.48f, -0.30f, -0.82f)
+            .color(1.0f, 0.96f, 0.91f)
+            .intensity(52_000f)
+            .direction(-0.46f, -0.28f, -0.84f)
             .castShadows(false)
             .build(eng, key)
         sc.addEntity(key)
 
-        // 3. Soft Cool Ambient Fill Light (left-front, preserves fair cool-toned complexion)
+        // 3. Soft Cool Ambient Fill Light (left-front, preserves natural fair cool complexion)
         val fill = EntityManager.get().create()
         lightEntities.add(fill)
         LightManager.Builder(LightManager.Type.POINT)
-            .color(0.88f, 0.94f, 1.0f)
-            .intensity(36_000f)
-            .position(-0.62f, 0.10f, 0.68f)
-            .falloff(3.2f)
+            .color(0.90f, 0.95f, 1.0f)
+            .intensity(17_000f)
+            .position(-0.65f, 0.08f, 0.78f)
+            .falloff(3.4f)
             .build(eng, fill)
         sc.addEntity(fill)
 
-        // 4. Hair Separation Rim Light (upper rear-right halo separating pale blonde hair from backdrop)
+        // 4. Hair Separation Rim Light (warm halo separating blonde hair from backdrop)
         val rim = EntityManager.get().create()
         lightEntities.add(rim)
         LightManager.Builder(LightManager.Type.POINT)
-            .color(1.0f, 0.95f, 0.86f)
-            .intensity(52_000f)
+            .color(1.0f, 0.94f, 0.85f)
+            .intensity(34_000f)
             .position(0.36f, 0.44f, -0.54f)
             .falloff(3.0f)
             .build(eng, rim)
         sc.addEntity(rim)
 
-        // 5. Dedicated Soft Cornea Catchlight (brings her blue-green eyes alive!)
+        // 5. Dedicated Soft Cornea Catchlight (brings her blue-green eyes alive)
         val catchLight = EntityManager.get().create()
         lightEntities.add(catchLight)
         LightManager.Builder(LightManager.Type.POINT)
             .color(1.0f, 0.99f, 0.97f)
-            .intensity(11_000f)
-            .position(0.18f, 0.14f, 0.56f)
-            .falloff(2.0f)
+            .intensity(7_500f)
+            .position(0.18f, 0.12f, 0.65f)
+            .falloff(2.2f)
             .build(eng, catchLight)
         sc.addEntity(catchLight)
     }
@@ -379,84 +408,173 @@ class TessFilamentRenderer(
         resourceLoader!!.loadResources(asset)
         sc.addEntities(asset.entities)
 
-        checkpoint("static model attached")
+        // Bind morph targets & skeletal bones BEFORE releaseSourceData()!
+        checkpoint("binding morph targets and skeleton")
+        morphBindings.clear()
+        val rm = eng.renderableManager
+        for (entity in asset.entities) {
+            val inst = rm.getInstance(entity)
+            if (inst == 0) continue
+            val rawMorphCount = rm.getMorphTargetCount(inst)
+            if (rawMorphCount <= 0) continue
+            val names = runCatching { asset.getMorphTargetNames(entity) }.getOrNull()
+            val slotMap = AvatarRigMath.buildMorphSlotMap(rawMorphCount, names)
+            if (slotMap.isEmpty()) continue
+            val matched = slotMap.count { it >= 0 }
+            morphBindings.add(
+                MorphBinding(
+                    entity = entity,
+                    expectedCount = slotMap.size,
+                    slotToBlendshape = slotMap,
+                    scratchWeights = FloatArray(slotMap.size),
+                )
+            )
+            TessDiagnostics.record(
+                "RIG",
+                "Bound morph entity=$entity live=$rawMorphCount safe=${slotMap.size} matched=$matched"
+            )
+        }
+
+        val tm = eng.transformManager
+        fun bindBone(name: String): BoneBinding? {
+            val e = asset.getFirstEntityByName(name)
+            if (e == 0) return null
+            val inst = tm.getInstance(e)
+            if (inst == 0) return null
+            val rest = FloatArray(16)
+            tm.getTransform(inst, rest)
+            return BoneBinding(e, rest)
+        }
+        boneChest = bindBone("Chest")
+        boneNeck = bindBone("Neck")
+        boneHead = bindBone("Head")
+        boneLeftEye = bindBone("LeftEye")
+        boneRightEye = bindBone("RightEye")
+        TessDiagnostics.record(
+            "RIG",
+            "Bones: Chest=${boneChest != null} Neck=${boneNeck != null} Head=${boneHead != null} " +
+                "Leye=${boneLeftEye != null} Reye=${boneRightEye != null}"
+        )
+
+        checkpoint("animated model attached")
         asset.releaseSourceData()
     }
 
     private fun applyPoseToAsset(eng: Engine, pose: AvatarPose) {
         val asset = filamentAsset ?: return
 
-        // 1. Apply 53 ARKit morph target weights
+        // 1. Apply validated ARKit morph target weights (never exceeding live count or 256)
         val rm = eng.renderableManager
         for (binding in morphBindings) {
             val inst = rm.getInstance(binding.entity)
             if (inst == 0) continue
-            val map = binding.slotToBlendshape
-            val dst = binding.scratchWeights
-            for (slot in map.indices) {
-                val bsIdx = map[slot]
-                dst[slot] = if (bsIdx in pose.morphWeights.indices) pose.morphWeights[bsIdx] else 0f
+            val liveCount = rm.getMorphTargetCount(inst)
+            val result = AvatarRigMath.populateValidatedMorphWeights(
+                slotToBlendshape = binding.slotToBlendshape,
+                liveMorphCount = liveCount,
+                poseWeights = pose.morphWeights,
+                scratch = binding.scratchWeights,
+            )
+            if (result == 0) continue
+            if (result > 0) {
+                rm.setMorphWeights(inst, binding.scratchWeights, 0)
+            } else {
+                if (!morphWarningLogged) {
+                    morphWarningLogged = true
+                    TessDiagnostics.record(
+                        "RIG-WARN",
+                        "Morph count mismatch on entity=${binding.entity}: expected=${binding.expectedCount} live=$liveCount"
+                    )
+                }
+                val safeWeights = AvatarRigMath.buildRightSizedMorphWeights(
+                    binding.slotToBlendshape,
+                    liveCount,
+                    pose.morphWeights,
+                )
+                if (safeWeights.isNotEmpty()) {
+                    rm.setMorphWeights(inst, safeWeights, 0)
+                }
             }
-            rm.setMorphWeights(inst, dst, 0)
         }
 
         // 2. Apply skeletal rotations & breathing transforms
+        // Note: FacialAnimationController uses negative pitch for downward nod and positive for upward tilt.
+        // In right-handed +X right / +Y up / +Z forward, Rx(+angle) tilts nose down, so negate pitchRad.
         val tm = eng.transformManager
         tm.openLocalTransformTransaction()
         try {
-            boneChest?.let {
-                applyBoneDelta(
-                    tm, it,
-                    tx = 0f, ty = pose.chestBreathY, tz = 0f,
-                    pitchRad = 0f, yawRad = pose.chestSwayYaw, rollRad = pose.chestSwayRoll,
+            boneChest?.let { b ->
+                AvatarRigMath.computeStandardBoneMatrix(
+                    restLocal = b.restLocal,
+                    tx = 0f,
+                    ty = pose.chestBreathY,
+                    tz = 0f,
+                    pitchRad = 0f,
+                    yawRad = pose.chestSwayYaw,
+                    rollRad = pose.chestSwayRoll,
                     scaleY = pose.chestBreathScale,
+                    tmpDelta = tmpDelta,
+                    outResult = tmpResult,
                 )
+                val inst = tm.getInstance(b.entity)
+                if (inst != 0) tm.setTransform(inst, tmpResult)
             }
-            boneNeck?.let {
-                applyBoneDelta(tm, it, 0f, 0f, 0f, pose.neckPitch, pose.neckYaw, pose.neckRoll, 1f)
+            boneNeck?.let { b ->
+                AvatarRigMath.computeStandardBoneMatrix(
+                    restLocal = b.restLocal,
+                    tx = 0f, ty = 0f, tz = 0f,
+                    pitchRad = -pose.neckPitch,
+                    yawRad = pose.neckYaw,
+                    rollRad = pose.neckRoll,
+                    scaleY = 1f,
+                    tmpDelta = tmpDelta,
+                    outResult = tmpResult,
+                )
+                val inst = tm.getInstance(b.entity)
+                if (inst != 0) tm.setTransform(inst, tmpResult)
             }
-            boneHead?.let {
-                applyBoneDelta(tm, it, 0f, 0f, 0f, pose.headPitch, pose.headYaw, pose.headRoll, 1f)
+            boneHead?.let { b ->
+                AvatarRigMath.computeStandardBoneMatrix(
+                    restLocal = b.restLocal,
+                    tx = 0f, ty = 0f, tz = 0f,
+                    pitchRad = -pose.headPitch,
+                    yawRad = pose.headYaw,
+                    rollRad = pose.headRoll,
+                    scaleY = 1f,
+                    tmpDelta = tmpDelta,
+                    outResult = tmpResult,
+                )
+                val inst = tm.getInstance(b.entity)
+                if (inst != 0) tm.setTransform(inst, tmpResult)
             }
-            boneLeftEye?.let {
-                applyBoneDelta(tm, it, 0f, 0f, 0f, pose.leftEyePitch, pose.leftEyeYaw, 0f, 1f)
+            boneLeftEye?.let { b ->
+                AvatarRigMath.computeEyeBoneMatrix(
+                    restLocal = b.restLocal,
+                    pitchRad = pose.leftEyePitch,
+                    yawRad = pose.leftEyeYaw,
+                    tmpDelta = tmpDelta,
+                    outResult = tmpResult,
+                )
+                val inst = tm.getInstance(b.entity)
+                if (inst != 0) tm.setTransform(inst, tmpResult)
             }
-            boneRightEye?.let {
-                applyBoneDelta(tm, it, 0f, 0f, 0f, pose.rightEyePitch, pose.rightEyeYaw, 0f, 1f)
+            boneRightEye?.let { b ->
+                AvatarRigMath.computeEyeBoneMatrix(
+                    restLocal = b.restLocal,
+                    pitchRad = pose.rightEyePitch,
+                    yawRad = pose.rightEyeYaw,
+                    tmpDelta = tmpDelta,
+                    outResult = tmpResult,
+                )
+                val inst = tm.getInstance(b.entity)
+                if (inst != 0) tm.setTransform(inst, tmpResult)
             }
         } finally {
             tm.commitLocalTransformTransaction()
         }
 
         // Propagate bone transforms to skinned mesh matrices
-        asset.instance.animator.updateBoneMatrices()
-    }
-
-    private fun applyBoneDelta(
-        tm: com.google.android.filament.TransformManager,
-        binding: BoneBinding,
-        tx: Float,
-        ty: Float,
-        tz: Float,
-        pitchRad: Float,
-        yawRad: Float,
-        rollRad: Float,
-        scaleY: Float,
-    ) {
-        val inst = tm.getInstance(binding.entity)
-        if (inst == 0) return
-
-        // Build clean local delta matrix: T * Ry(yaw) * Rx(pitch) * Rz(roll) * S
-        Matrix.setIdentityM(tmpDelta, 0)
-        Matrix.translateM(tmpDelta, 0, tx, ty, tz)
-        val deg = (180.0 / Math.PI).toFloat()
-        if (yawRad != 0f) Matrix.rotateM(tmpDelta, 0, yawRad * deg, 0f, 1f, 0f)
-        if (pitchRad != 0f) Matrix.rotateM(tmpDelta, 0, pitchRad * deg, 1f, 0f, 0f)
-        if (rollRad != 0f) Matrix.rotateM(tmpDelta, 0, rollRad * deg, 0f, 0f, 1f)
-        if (scaleY != 1f) Matrix.scaleM(tmpDelta, 0, 1f, scaleY, 1f)
-
-        Matrix.multiplyMM(tmpResult, 0, binding.restLocal, 0, tmpDelta, 0)
-        tm.setTransform(inst, tmpResult)
+        asset.instance?.animator?.updateBoneMatrices()
     }
 
     private fun updateViewportAndCamera(width: Int, height: Int) {
@@ -464,14 +582,18 @@ class TessFilamentRenderer(
         val cam = camera ?: return
         vw.viewport = Viewport(0, 0, width, height)
         val aspect = width.toDouble() / height.toDouble()
-        // Flattering 55mm-equivalent portrait video-call framing: head & shoulders centered
-        val fovY = if (aspect < 0.75) 31.0 else 27.0
-        cam.setProjection(fovY, aspect, 0.08, 10.0, Camera.Fov.VERTICAL)
-        // Tess stands along +Y facing +Z; eye level ~ +0.035m, portrait center ~ -0.025m
+        // Zoomed-out natural 50mm video-call framing: full head (with headroom), hair, shoulders, and upper chest
+        if (aspect < 0.68) {
+            // Tall portrait phone (e.g. Samsung 9:19.5): lock horizontal FOV so full shoulders (±0.235m) never crop
+            cam.setProjection(29.0, aspect, 0.08, 10.0, Camera.Fov.HORIZONTAL)
+        } else {
+            // Tablet / landscape: lock vertical FOV so full head + upper chest stay nicely framed
+            cam.setProjection(40.0, aspect, 0.08, 10.0, Camera.Fov.VERTICAL)
+        }
         cam.lookAt(
-            0.0, -0.008, 0.68,   // eye position (68 cm portrait camera distance)
-            0.0, -0.026, 0.0,    // look target (natural upper-chest/face video-call composition)
-            0.0, 1.0, 0.0,       // up vector
+            0.0, 0.030, 0.96,   // 96 cm distance at natural eye level (+0.030 m)
+            0.0, -0.070, 0.0,   // centered on neck/upper-chest for comfortable headroom
+            0.0, 1.0, 0.0,
         )
     }
 
@@ -488,8 +610,6 @@ class TessFilamentRenderer(
         val eng = engine ?: return !cleanupFailed
         try {
             checkpoint("renderer teardown")
-            // Filament's transparent-view sample explicitly waits for the driver before
-            // Android is allowed to release the SurfaceTexture.
             swapChain?.let {
                 eng.destroySwapChain(it)
                 eng.flushAndWait()

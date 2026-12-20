@@ -136,6 +136,20 @@ object AudioFormantAnalyzer {
 
     private fun readSignedShortLE(b: ByteArray, o: Int): Short =
         readShortLE(b, o).toShort()
+
+    /**
+     * Returns true when [wavBytes] holds valid 16-bit PCM audio with audible non-silent energy.
+     * Guards against OEM TTS engines that succeed in `synthesizeToFile` while writing a silent WAV.
+     */
+    fun hasAudiblePcm16(wavBytes: ByteArray): Boolean {
+        val frames = analyzeWavPcm16(wavBytes)
+        if (frames.isEmpty()) return false
+        var peak = 0f
+        for (f in frames) {
+            if (f.rms > peak) peak = f.rms
+        }
+        return peak >= 0.08f
+    }
 }
 
 /**

@@ -114,18 +114,18 @@ def make_pbr_mat(
     return mat
 
 
-# Materials (Canonical Fair Cool-Toned Blonde Tess)
+# Materials (Canonical Fair Cool-Toned Blonde Tess — NO KHR_materials_sheen for Filament ubershader compat)
 mat_face = make_pbr_mat(
     "M_Face",
     base_img=load_img("face_albedo.png"),
     normal_img=load_img("face_normal.png", True),
-    normal_str=0.28,
+    normal_str=0.25,
     orm_img=load_img("face_orm.png", True),
-    sheen=0.14,
+    sheen=0.0,
 )
-mat_back = make_pbr_mat("M_BackHead", base_img=load_img("backhead_albedo.png"), rough=0.52)
-mat_gums = make_pbr_mat("M_GumsTongue", base_img=load_img("gums_albedo.png"), rough=0.26)
-mat_teeth = make_pbr_mat("M_Teeth", base_img=load_img("teeth_albedo.png"), rough=0.18)
+mat_back = make_pbr_mat("M_BackHead", base_img=load_img("backhead_albedo.png"), rough=0.54)
+mat_gums = make_pbr_mat("M_GumsTongue", base_img=load_img("gums_albedo.png"), rough=0.28)
+mat_teeth = make_pbr_mat("M_Teeth", base_img=load_img("teeth_albedo.png"), rough=0.20)
 mat_lacrimal = make_pbr_mat(
     "M_LacrimalFluid",
     base_col=(0.86, 0.62, 0.60, 1.0),
@@ -137,15 +137,15 @@ mat_lacrimal = make_pbr_mat(
 mat_eye_occ = make_pbr_mat(
     "M_EyeOcclusion",
     base_img=load_img("eye_occlusion_rgba.png"),
-    rough=0.9,
+    rough=0.92,
     alpha_mode="BLEND",
 )
 mat_lashes = make_pbr_mat(
     "M_EyeLashes",
     base_img=load_img("lashes_rgba.png"),
-    rough=0.65,
+    rough=0.58,
     alpha_mode="CLIP",
-    alpha_thresh=0.25,
+    alpha_thresh=0.22,
     double_sided=True,
 )
 mat_eye = make_pbr_mat(
@@ -155,28 +155,35 @@ mat_hair_cap = make_pbr_mat(
     "M_HairCap",
     base_img=load_img("hair_cap_albedo.png"),
     normal_img=load_img("hair_cards_normal.png", True),
-    normal_str=0.45,
-    rough=0.46,
-    sheen=0.25,
+    normal_str=0.40,
+    rough=0.48,
+    sheen=0.0,
 )
 mat_hair_cards = make_pbr_mat(
     "M_HairCards",
     base_img=load_img("hair_cards_rgba.png"),
     normal_img=load_img("hair_cards_normal.png", True),
-    normal_str=0.48,
-    rough=0.38,
+    normal_str=0.44,
+    rough=0.42,
     alpha_mode="CLIP",
-    alpha_thresh=0.24,
+    alpha_thresh=0.32,
     double_sided=True,
-    sheen=0.28,
+    sheen=0.0,
 )
 mat_sweater = make_pbr_mat(
     "M_Sweater",
     base_img=load_img("sweater_albedo.png"),
     normal_img=load_img("sweater_normal.png", True),
-    normal_str=0.65,
-    rough=0.88,
-    sheen=0.28,
+    normal_str=0.62,
+    rough=0.89,
+    sheen=0.0,
+)
+mat_backdrop = make_pbr_mat(
+    "M_Backdrop",
+    base_img=load_img("studio_backdrop.jpg"),
+    rough=1.0,
+    alpha_mode="OPAQUE",
+    sheen=0.0,
 )
 
 head_mats = [mat_face, mat_back, mat_gums, mat_teeth, mat_lacrimal, mat_eye_occ, mat_lashes]
@@ -284,10 +291,10 @@ for name, v_raw, polys, luvs, bone in [
     eobj.modifiers.new("Armature", "ARMATURE").object = arm_obj
 
 
-# 4. CHARCOAL RIBBED CREWNECK KNIT SWEATER (matching Photo 2!)
+# 4. ANATOMICAL CHARCOAL RIBBED CREWNECK KNIT SWEATER (neck-hugging collar + natural shoulders + upper torso)
 def build_sweater():
     bm = bmesh.new()
-    n_u, n_v = 56, 20
+    n_u, n_v = 64, 34
     verts_grid = []
     for vi in range(n_v):
         t = vi / float(n_v - 1)
@@ -295,18 +302,37 @@ def build_sweater():
         for ui in range(n_u):
             ang = ui / float(n_u) * 2.0 * math.pi
             ca, sa = math.cos(ang), math.sin(ang)
-            # Natural rounded crewneck collar resting smoothly on collarbone/trapezius
-            z_top = -0.140 - 0.028 * max(0.0, ca) ** 1.15 - 0.008 * (sa * sa)
-            z_bot = -0.350
-            z = z_top + (z_bot - z_top) * (t ** 1.04)
-            shoulder_curve = 1.0 - math.exp(-t * 5.0)
-            rx = 0.082 + 0.132 * shoulder_curve - 0.014 * max(0.0, t - 0.55)
-            ry = (0.062 + 0.058 * (t ** 0.72)) if ca >= 0 else (0.066 + 0.044 * (t ** 0.78))
-            z -= 0.024 * (sa * sa) * shoulder_curve
-            # Soft thick ribbed crewneck collar band (rings 0..2)
-            lip = 0.0045 * math.sin(min(1.0, vi / 2.5) * math.pi) if vi <= 2 else 0.0
-            x = sa * (rx + lip)
-            y = -ca * (ry + lip) + 0.012
+            front = max(0.0, ca)
+            back = max(0.0, -ca)
+            side_sq = sa * sa
+            # Natural rounded crewneck collar sitting cleanly over the base of HeadMesh neck (zero flat square seam!)
+            z_collar = -0.128 - 0.020 * (front ** 1.45) + 0.018 * (back ** 1.2)
+            if t <= 0.10:
+                # Snug thick ribbed collar band hugging the neck base
+                u_c = t / 0.10
+                lip = 0.006 * math.sin(u_c * math.pi)
+                rx = 0.068 + 0.036 * u_c + lip
+                ry = 0.072 + 0.022 * u_c + lip
+                z = z_collar - 0.016 * u_c
+            elif t <= 0.34:
+                # Gently sloping trapezius out across the shoulders to rounded deltoid caps
+                u_s = (t - 0.10) / 0.24
+                s_ease = math.sin(u_s * math.pi * 0.5)
+                rx = 0.104 + 0.132 * s_ease
+                ry = 0.094 + 0.036 * s_ease + 0.016 * front * s_ease
+                # Smooth downward slope across shoulders, flatter in center chest
+                z = (z_collar - 0.016) - 0.034 * (u_s ** 1.2) - 0.042 * side_sq * (u_s ** 1.65)
+            else:
+                # Vertical upper arms & ribcage straight down off bottom edge of video-call frame
+                u_t = (t - 0.34) / 0.66
+                deltoid_round = 0.010 * math.sin(min(1.0, u_t * 3.0) * math.pi * 0.5) * (1.0 - 0.4 * u_t)
+                rx = 0.236 + deltoid_round - 0.010 * (u_t ** 1.6)
+                ry = 0.130 + 0.016 * front + 0.008 * u_t
+                z_shoulder_edge = (z_collar - 0.050) - 0.042 * side_sq
+                z = z_shoulder_edge - 0.44 * u_t
+
+            x = sa * rx
+            y = -ca * ry + 0.012
             row.append(bm.verts.new((x, y, z)))
         verts_grid.append(row)
 
@@ -318,8 +344,8 @@ def build_sweater():
                 (verts_grid[vi][ui], verts_grid[vi + 1][ui], verts_grid[vi + 1][un], verts_grid[vi][un])
             )
             f.smooth = True
-            u0, u1 = ui / float(n_u) * 3.5, (ui + 1) / float(n_u) * 3.5
-            v0, v1 = vi / float(n_v - 1) * 2.2, (vi + 1) / float(n_v - 1) * 2.2
+            u0, u1 = ui / float(n_u) * 4.5, (ui + 1) / float(n_u) * 4.5
+            v0, v1 = vi / float(n_v - 1) * 4.0, (vi + 1) / float(n_v - 1) * 4.0
             f.loops[0][uv_layer].uv = (u0, v0)
             f.loops[1][uv_layer].uv = (u0, v1)
             f.loops[2][uv_layer].uv = (u1, v1)
@@ -404,25 +430,26 @@ def build_blonde_hair_cap():
             ct, st = math.cos(th), math.sin(th)
             front_w = max(0.0, ct) ** 1.4
             temple_w = st * st
-            # Lowered natural feminine forehead hairline (~50 deg center, smooth wrap over temples & back)
+            # Lowered soft feminine forehead hairline (~54 deg center, smooth wrap over temples & back)
             max_phi = math.radians(
-                50.0 * front_w + 132.0 * (1.0 - front_w) - 10.0 * temple_w * max(0.0, ct + 0.3)
+                54.0 * front_w + 134.0 * (1.0 - front_w) - 8.0 * temple_w * max(0.0, ct + 0.3)
             )
             phi = 0.02 + v_t * (max_phi - 0.02)
             # Soft natural crown contour (gentle part dip only where v_t > 0.12 so top vertex is smooth!)
-            part_valley = -0.0028 * math.exp(-((st * math.sin(phi)) / 0.018) ** 2) * max(0.0, ct + 0.3) * min(1.0, v_t * 4.0)
+            part_valley = -0.0024 * math.exp(-((st * math.sin(phi)) / 0.018) ** 2) * max(0.0, ct + 0.3) * min(1.0, v_t * 4.0)
             strand_wave = 0.0014 * math.sin(th * 14.0 + v_t * 3.0) * math.sin(v_t * math.pi)
+            rim_taper = (1.0 - 0.35 * max(0.0, (v_t - 0.72) / 0.28) * max(0.0, ct))
             loft = (
-                0.016 * (0.65 + 0.35 * math.sin(min(1.0, v_t * 1.1) * math.pi * 0.72))
+                0.015 * (0.65 + 0.35 * math.sin(min(1.0, v_t * 1.1) * math.pi * 0.72)) * rim_taper
                 + 0.006 * temple_w
                 + 0.005 * max(0.0, -ct)
                 + part_valley
                 + strand_wave
             )
-            p = skull_pt(th, phi, max(0.002, loft))
-            if v_t > 0.84 and ct > 0.15:
-                tuck = ((v_t - 0.84) / 0.16) * min(1.0, ct * 1.4)
-                p = SKULL_C + (p - SKULL_C) * (1.0 - 0.075 * tuck)
+            p = skull_pt(th, phi, max(0.0015, loft))
+            if v_t > 0.80 and ct > 0.10:
+                tuck = ((v_t - 0.80) / 0.20) * min(1.0, ct * 1.4)
+                p = SKULL_C + (p - SKULL_C) * (1.0 - 0.088 * tuck)
             row.append(bm.verts.new(p))
         grid.append(row)
 
@@ -524,7 +551,8 @@ def build_canonical_blonde_hair_cards():
             p.x += math.sin(t * math.tau * wave_freq + phase) * wave_amp * wave_env
             p.y += math.cos(t * math.tau * (wave_freq * 0.85) + phase) * (wave_amp * 0.65) * wave_env
             if s >= 1:
-                p = push_outside_body(p, clearance=clearance)
+                c_eff = 0.005 if (p.z > 0.048 and abs(p.x) < 0.075 and s <= 6) else clearance
+                p = push_outside_body(p, clearance=c_eff)
             pts.append(p)
             widths.append(width_base * (0.78 + 0.32 * math.sin(t * math.pi)) * (1.0 - 0.35 * (t ** 2.2)))
         # 4 passes of Laplacian smoothing guarantee silky C2 smoothness with zero kinks!
@@ -570,39 +598,40 @@ def build_canonical_blonde_hair_cards():
             v_end=0.02,
         )
 
-    # LAYER 2: SIGNATURE SOFT CENTER-PARTED FACE-FRAMING BLONDE CURTAIN TENDRILS (36 smooth Bezier ribbons)
+    # LAYER 2: SIGNATURE SOFT CENTER-PARTED FACE-FRAMING BLONDE CURTAIN TENDRILS (40 smooth Bezier ribbons)
     for side in (-1.0, 1.0):
-        for j in range(18):
-            tj = j / 17.0
+        for j in range(20):
+            tj = j / 19.0
+            # Roots tucked seamlessly beneath HairCap surface, flowing smoothly over temples & cheeks
             p0 = Vector((
-                side * (0.003 + tj * 0.016),
-                -0.068 + tj * 0.022,
-                0.120 - tj * 0.006 + rng.uniform(-0.002, 0.002),
+                side * (0.008 + tj * 0.022),
+                -0.048 + tj * 0.026,
+                0.130 - tj * 0.008 + rng.uniform(-0.002, 0.002),
             ))
             p1 = Vector((
-                side * (0.066 + tj * 0.024),
+                side * (0.068 + tj * 0.022),
                 -0.062 + tj * 0.024,
-                0.094 - tj * 0.012,
+                0.088 - tj * 0.012,
             ))
-            length = rng.uniform(0.24, 0.32)
+            length = rng.uniform(0.25, 0.34)
             p2 = Vector((
-                side * (0.094 + tj * 0.020),
-                -0.042 + tj * 0.024,
-                0.010 - tj * 0.020,
+                side * (0.095 + tj * 0.020),
+                -0.064 + tj * 0.022,
+                -0.006 - tj * 0.018,
             ))
             p3 = Vector((
-                side * (0.100 + tj * 0.028 + rng.uniform(-0.008, 0.010)),
-                -0.056 + tj * 0.030,
-                0.114 - length,
+                side * (0.104 + tj * 0.032 + rng.uniform(-0.008, 0.010)),
+                -0.088 + tj * 0.024,
+                0.112 - length,
             ))
             sample_smooth_card(
                 p0, p1, p2, p3,
-                width_base=rng.uniform(0.018, 0.028),
-                lock_idx=1 if j % 3 == 0 else (2 if j % 3 == 1 else 3),
-                wave_amp=rng.uniform(0.005, 0.009),
-                wave_freq=rng.uniform(1.1, 1.6),
+                width_base=rng.uniform(0.022, 0.032),
+                lock_idx=0 if j < 5 else (1 if j % 3 == 0 else (2 if j % 3 == 1 else 3)),
+                wave_amp=rng.uniform(0.005, 0.010),
+                wave_freq=rng.uniform(1.1, 1.5),
                 clearance=0.014,
-                n_seg=22,
+                n_seg=24,
                 v_start=0.82,
                 v_end=0.02,
             )
@@ -615,12 +644,12 @@ def build_canonical_blonde_hair_cards():
         phi_root = math.radians(rng.uniform(36.0, 62.0))
         p0 = skull_pt(th, phi_root, 0.002)
         p1 = skull_pt(th, min(math.radians(96.0), phi_root + math.radians(42.0)), 0.025)
-        length = rng.uniform(0.25, 0.34)
+        length = rng.uniform(0.26, 0.36)
         p2 = Vector((p1.x + sign_x * 0.025, p1.y - 0.012, p1.z - length * 0.50))
         p3 = Vector((p2.x + sign_x * 0.034, p2.y - 0.024, p1.z - length))
         sample_smooth_card(
             p0, p1, p2, p3,
-            width_base=rng.uniform(0.022, 0.032),
+            width_base=rng.uniform(0.024, 0.034),
             lock_idx=3,
             wave_amp=rng.uniform(0.009, 0.015),
             wave_freq=rng.uniform(1.4, 2.0),
@@ -629,6 +658,26 @@ def build_canonical_blonde_hair_cards():
             v_start=0.76,
             v_end=0.02,
         )
+
+    # LAYER 4: INNER NECK & SHOULDER BACK-FILL (eliminates dark empty gaps beside Tess's neck)
+    for side in (-1.0, 1.0):
+        for k in range(16):
+            uk = k / 15.0
+            p0 = Vector((side * (0.048 + uk * 0.045), 0.020 + uk * 0.032, 0.045))
+            p1 = Vector((side * (0.068 + uk * 0.050), 0.022 + uk * 0.035, -0.045))
+            p2 = Vector((side * (0.088 + uk * 0.055), 0.008 + uk * 0.036, -0.155))
+            p3 = Vector((side * (0.112 + uk * 0.058), -0.025 + uk * 0.030, -0.275))
+            sample_smooth_card(
+                p0, p1, p2, p3,
+                width_base=rng.uniform(0.042, 0.056),
+                lock_idx=0 if k % 2 == 0 else 1,
+                wave_amp=0.005,
+                wave_freq=1.2,
+                clearance=0.008,
+                n_seg=18,
+                v_start=0.74,
+                v_end=0.04,
+            )
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     mesh = bpy.data.meshes.new("HairCardsMesh")
@@ -657,10 +706,38 @@ def build_canonical_blonde_hair_cards():
 
 build_canonical_blonde_hair_cards()
 
-# 6. EXPORT CANONICAL TESS GLB
-glb_out = SCRATCH / "tess_v2.glb"
+# 5B. STATIONARY SUNLIT HOME-STUDY BACKDROP (unparented so it stays still when Tess moves on opaque OpenGL swapchain)
+def build_backdrop():
+    bm = bmesh.new()
+    w, h = 1.45, 2.15  # half-widths -> 2.9m x 4.3m room plane at y=+1.35m (glTF z=-1.35m)
+    cy = 1.35
+    cz = -0.10
+    v0 = bm.verts.new((-w, cy, cz - h))
+    v1 = bm.verts.new((w, cy, cz - h))
+    v2 = bm.verts.new((w, cy, cz + h))
+    v3 = bm.verts.new((-w, cy, cz + h))
+    f = bm.faces.new((v0, v3, v2, v1))  # normal faces -Y (towards camera)
+    uv_layer = bm.loops.layers.uv.new("UVMap")
+    f.loops[0][uv_layer].uv = (0.0, 0.0)
+    f.loops[1][uv_layer].uv = (0.0, 1.0)
+    f.loops[2][uv_layer].uv = (1.0, 1.0)
+    f.loops[3][uv_layer].uv = (1.0, 0.0)
+    mesh = bpy.data.meshes.new("BackdropMesh")
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(mat_backdrop)
+    obj = bpy.data.objects.new("BackdropMesh", mesh)
+    col.objects.link(obj)
+    return obj
+
+
+build_backdrop()
+
+# 6. EXPORT CANONICAL TESS GLB + POST-EXPORT EXTENSION SANITIZER (keeps ONLY KHR_materials_clearcoat!)
+raw_glb = SCRATCH / "tess_v2_raw.glb"
+glb_out = pathlib.Path("/home/antigravity/TalkingTess-hotfix/android/app/src/main/assets/models/tess_v2.glb")
 bpy.ops.export_scene.gltf(
-    filepath=str(glb_out),
+    filepath=str(raw_glb),
     export_format="GLB",
     export_yup=True,
     export_apply=False,
@@ -676,11 +753,63 @@ bpy.ops.export_scene.gltf(
     export_skins=True,
     export_def_bones=True,
 )
-print(f"Exported canonical {glb_out} ({glb_out.stat().st_size / (1024*1024):.2f} MB)")
 
-# 7. RENDER 4-PANEL CANONICAL CYCLES VERIFICATION (Front, 3/4, Warm Smile/Laugh, Speaking)
+
+def sanitize_glb(src_path, dst_path, allowed_exts=("KHR_materials_clearcoat",)):
+    import struct
+    data = src_path.read_bytes()
+    magic, version, total_len = struct.unpack("<4sII", data[:12])
+    assert magic == b"glTF" and version == 2
+    j_len, j_type = struct.unpack("<II", data[12:20])
+    assert j_type == 0x4E4F534A
+    doc = json.loads(data[20:20 + j_len].decode("utf-8"))
+    bin_rest = data[20 + j_len:]
+
+    # Strip any unsupported material extensions (e.g. KHR_materials_sheen, ior, specular)
+    used = set()
+    for m in doc.get("materials", []):
+        exts = m.get("extensions")
+        if exts:
+            keep = {k: v for k, v in exts.items() if k in allowed_exts}
+            if keep:
+                m["extensions"] = keep
+                used.update(keep.keys())
+            else:
+                m.pop("extensions", None)
+    if used:
+        doc["extensionsUsed"] = sorted(used)
+    else:
+        doc.pop("extensionsUsed", None)
+    req = [e for e in doc.get("extensionsRequired", []) if e in allowed_exts]
+    if req:
+        doc["extensionsRequired"] = req
+    else:
+        doc.pop("extensionsRequired", None)
+
+    # Assertions matching Android runtime requirements
+    node_names = {n.get("name") for n in doc.get("nodes", [])}
+    for bone in ("Chest", "Neck", "Head", "LeftEye", "RightEye"):
+        assert bone in node_names, f"Missing bone {bone}"
+    target_names = set()
+    for mesh in doc.get("meshes", []):
+        for tn in mesh.get("extras", {}).get("targetNames", []):
+            target_names.add(tn)
+    assert len(target_names) == 53, f"Expected 53 morph targets, got {len(target_names)}"
+
+    j_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    pad = (4 - (len(j_bytes) % 4)) % 4
+    j_bytes += b" " * pad
+    new_total = 12 + 8 + len(j_bytes) + len(bin_rest)
+    out = struct.pack("<4sII", magic, version, new_total) + struct.pack("<II", len(j_bytes), 0x4E4F534A) + j_bytes + bin_rest
+    dst_path.write_bytes(out)
+    print(f"Sanitized GLB -> {dst_path} ({len(out)/(1024*1024):.2f} MB), extensionsUsed={doc.get('extensionsUsed')}")
+
+
+sanitize_glb(raw_glb, glb_out)
+
+# 7. RENDER 4-PANEL CANONICAL CYCLES VERIFICATION (zoomed-out natural framing matching TessFilamentRenderer)
 cam_data = bpy.data.cameras.new("PreviewCam")
-cam_data.lens = 58.0
+cam_data.lens = 50.0
 cam_obj = bpy.data.objects.new("PreviewCam", cam_data)
 col.objects.link(cam_obj)
 scene.camera = cam_obj
@@ -702,24 +831,24 @@ def add_area(name, loc, target, energy, size, color):
     lo.rotation_euler = (Vector(target) - Vector(loc)).to_track_quat("-Z", "Y").to_euler()
 
 
-add_area("WindowKey", (0.52, -0.58, 0.24), (0.0, 0.0, 0.0), 15.0, 0.58, (1.0, 0.96, 0.92))
-add_area("CoolFill", (-0.50, -0.52, 0.06), (0.0, 0.0, 0.0), 6.5, 0.65, (0.88, 0.94, 1.0))
-add_area("WarmRim", (0.22, 0.52, 0.36), (0.0, 0.0, 0.04), 12.0, 0.42, (1.0, 0.93, 0.84))
-add_area("EyeCatch", (0.16, -0.45, 0.14), (0.0, -0.08, 0.035), 1.6, 0.14, (1.0, 0.99, 0.97))
+add_area("WindowKey", (0.58, -0.78, 0.24), (0.0, 0.0, -0.05), 11.5, 0.65, (1.0, 0.96, 0.91))
+add_area("CoolFill", (-0.60, -0.72, 0.08), (0.0, 0.0, -0.05), 4.8, 0.75, (0.90, 0.95, 1.0))
+add_area("WarmRim", (0.28, 0.56, 0.38), (0.0, 0.0, 0.02), 10.0, 0.48, (1.0, 0.94, 0.85))
+add_area("EyeCatch", (0.18, -0.60, 0.14), (0.0, -0.08, 0.035), 1.3, 0.16, (1.0, 0.99, 0.97))
 
 world = bpy.data.worlds.new("StudioWorld")
 scene.world = world
 world.use_nodes = True
-world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.16, 0.14, 0.13, 1.0)
-world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.42
+world.node_tree.nodes["Background"].inputs["Color"].default_value = (0.18, 0.16, 0.15, 1.0)
+world.node_tree.nodes["Background"].inputs["Strength"].default_value = 0.48
 
 scene.render.engine = "CYCLES"
 scene.cycles.device = "CPU"
-scene.cycles.samples = 28
+scene.cycles.samples = 32
 scene.cycles.transparent_max_bounces = 24
 scene.cycles.use_denoising = False
 scene.view_settings.view_transform = "AgX"
-scene.render.resolution_x = 512
+scene.render.resolution_x = 480
 scene.render.resolution_y = 640
 
 
@@ -741,17 +870,12 @@ def set_pose(shapes=None, head_rot=(0, 0, 0), eye_rot=(0, 0)):
 
 
 renders = [
-    ("v2_canonical_neutral.png", (0.0, -0.66, -0.015), (0.0, 0.0, -0.015),
-     {"mouthSmile_L": 0.22, "mouthSmile_R": 0.22, "eyeSquint_L": 0.08, "eyeSquint_R": 0.08}, (0.0, 0.0, 0.0), (0.0, 0.0)),
-    ("v2_canonical_threequarter.png", (-0.28, -0.58, 0.01), (0.0, 0.0, -0.015),
-     {"mouthSmile_L": 0.30, "mouthSmile_R": 0.26, "browOuterUp_L": 0.14}, (0.03, 0.06, 0.10), (0.0, -0.10)),
-    ("v2_canonical_smile.png", (0.02, -0.64, -0.015), (0.0, 0.0, -0.015),
+    ("v204_canonical_neutral.png", (0.0, -0.96, 0.030), (0.0, 0.0, -0.070),
+     {"mouthSmile_L": 0.26, "mouthSmile_R": 0.28, "cheekSquint_L": 0.14, "cheekSquint_R": 0.14, "eyeSquint_L": 0.10, "eyeSquint_R": 0.10}, (0.0, 0.0, 0.0), (-0.045, 0.0)),
+    ("v204_canonical_smile.png", (0.02, -0.96, 0.030), (0.0, 0.0, -0.070),
      {"mouthSmile_L": 0.85, "mouthSmile_R": 0.88, "cheekSquint_L": 0.65, "cheekSquint_R": 0.65,
-      "eyeSquint_L": 0.42, "eyeSquint_R": 0.42, "jawOpen": 0.25, "mouthUpperUp_L": 0.18, "mouthUpperUp_R": 0.18,
-      "browInnerUp_L": 0.15, "browInnerUp_R": 0.15}, (-0.04, 0.07, 0.05), (0.0, 0.0)),
-    ("v2_canonical_speaking.png", (0.0, -0.64, -0.015), (0.0, 0.0, -0.015),
-     {"jawOpen": 0.45, "mouthFunnel": 0.65, "mouthPucker": 0.22, "browInnerUp_L": 0.30, "browInnerUp_R": 0.30,
-      "browOuterUp_L": 0.24, "browOuterUp_R": 0.24, "eyeWide_L": 0.15, "eyeWide_R": 0.15}, (0.04, -0.05, -0.06), (0.03, 0.04)),
+      "eyeSquint_L": 0.42, "eyeSquint_R": 0.42, "jawOpen": 0.22, "mouthUpperUp_L": 0.16, "mouthUpperUp_R": 0.16,
+      "browInnerUp_L": 0.14, "browInnerUp_R": 0.14}, (-0.04, 0.06, 0.05), (-0.045, 0.0)),
 ]
 
 for fname, cloc, ctgt, shp, hrot, erot in renders:

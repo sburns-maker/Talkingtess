@@ -116,9 +116,13 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 startListening()
             }
         },
+        onAudioWarning = { warning ->
+            _uiState.update { it.copy(errorBanner = warning) }
+        },
     )
 
     init {
+        com.talkingtess.avatar.diagnostics.TessDiagnostics.init(application)
         val loadedSettings = memoryStore.loadSettings()
         animationController.reducedMotion = loadedSettings.reducedMotion
         _uiState.update {
@@ -310,6 +314,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(updated: CompanionSettings) {
+        brain.clearReachabilityCache()
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
         _uiState.update {
@@ -325,6 +330,22 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
     }
+
+    fun testVoice() {
+        val sample = "Hi! Can you hear me clearly? My voice and lip sync are working together."
+        animationController.setEmotionState(Emotion.HAPPY, 0.9f)
+        _uiState.update {
+            it.copy(
+                emotion = Emotion.HAPPY,
+                captionSpeaker = "Tess",
+                captionText = sample,
+                errorBanner = null,
+            )
+        }
+        speechController.speak(sample)
+    }
+
+    fun ttsStatusSummary(): String = speechController.getTtsStatusSummary()
 
     fun testBackendConnection() {
         val s = _uiState.value.settings

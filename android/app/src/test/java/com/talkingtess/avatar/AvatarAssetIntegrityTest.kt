@@ -3,6 +3,7 @@ package com.talkingtess.avatar
 import com.talkingtess.avatar.animation.BlendshapeIndex
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -11,13 +12,14 @@ import java.nio.ByteOrder
 
 /**
  * Validates the packaged binary 3D GLB avatar asset (assets/models/tess_v2.glb)
- * to guarantee valid glTF 2.0 framing, all 53 Light Stage ARKit morph targets,
- * and all 5 skeletal animation bones (Chest, Neck, Head, LeftEye, RightEye).
+ * to guarantee valid glTF 2.0 framing, NO unsupported Filament ubershader extensions
+ * (such as KHR_materials_sheen which crashed Samsung hardware), all 53 Light Stage ARKit
+ * morph targets, all 5 skeletal animation bones, and required portrait/backdrop drawables.
  */
 class AvatarAssetIntegrityTest {
 
     @Test
-    fun packagedGlbContainsValidGltf2RigAndAll53Blendshapes() {
+    fun packagedGlbContainsValidGltf2RigAndAll53BlendshapesWithoutSheen() {
         val glbFile = File("src/main/assets/models/tess_v2.glb")
         assertTrue("Packaged GLB missing at ${glbFile.absolutePath}", glbFile.isFile)
         assertTrue("GLB should be substantial rigged PBR asset (> 2 MB)", glbFile.length() > 2_000_000L)
@@ -36,6 +38,32 @@ class AvatarAssetIntegrityTest {
         assertEquals("First chunk must be JSON", 0x4E4F534A, jsonChunkType)
         val jsonText = String(bytes, 20, jsonChunkLen, Charsets.UTF_8)
         val root = JSONObject(jsonText)
+
+        // Guard against the Samsung physical-device crash (missing sheenColorIndex uniform)
+        val allowedExtensions = setOf("KHR_materials_clearcoat")
+        root.optJSONArray("extensionsUsed")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val ext = arr.getString(i)
+                assertTrue("Disallowed glTF extension in extensionsUsed: $ext", ext in allowedExtensions)
+            }
+        }
+        root.optJSONArray("extensionsRequired")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val ext = arr.getString(i)
+                assertTrue("Disallowed glTF extension in extensionsRequired: $ext", ext in allowedExtensions)
+            }
+        }
+        val materials = root.getJSONArray("materials")
+        for (i in 0 until materials.length()) {
+            val mat = materials.getJSONObject(i)
+            val exts = mat.optJSONObject("extensions") ?: continue
+            val keys = exts.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                assertFalse("KHR_materials_sheen must never ship in tess_v2.glb", k == "KHR_materials_sheen")
+                assertTrue("Unexpected extension '$k' on material ${mat.optString("name")}", k in allowedExtensions)
+            }
+        }
 
         // Verify all 5 skeletal nodes exist
         val nodes = root.getJSONArray("nodes")
@@ -60,8 +88,10 @@ class AvatarAssetIntegrityTest {
             assertTrue("Missing morph target '$expected' in tess_v2.glb", expected in exportedTargetNames)
         }
 
-        // Verify sunlit bokeh backdrop resource exists
+        // Verify studio backdrop and upgraded fallback portrait drawables exist
         val backdrop = File("src/main/res/drawable/studio_backdrop.jpg")
         assertTrue("Studio backdrop drawable missing", backdrop.isFile && backdrop.length() > 20_000L)
+        val portrait = File("src/main/res/drawable/tess_safe_portrait.jpg")
+        assertTrue("Fallback portrait drawable missing", portrait.isFile && portrait.length() > 50_000L)
     }
 }

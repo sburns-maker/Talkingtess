@@ -1,6 +1,7 @@
 package com.talkingtess.avatar.ai
 
 import com.talkingtess.avatar.animation.Emotion
+import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryRepository
@@ -12,6 +13,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 data class TessReply(
@@ -57,6 +63,9 @@ class TessBrain(
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build(),
+    autoConnectTimeoutMs: Long = 1500L,
+    private val unreachableCooldownMs: Long = 45_000L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     companion object {
         private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -64,6 +73,25 @@ class TessBrain(
             "You are Tess, a warm, witty, grounded AI companion in a live video call. " +
                 "Be honest about your capabilities and never fabricate memories or actions. " +
                 "Respond naturally in 1 to 3 concise spoken sentences unless more detail is requested."
+    }
+
+    /** Fast client used strictly for AUTO_SMART probing so unreachable LAN hosts fall back swiftly. */
+    private val autoHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(autoConnectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(maxOf(4500L, autoConnectTimeoutMs * 2L), TimeUnit.MILLISECONDS)
+        .callTimeout(maxOf(5500L, autoConnectTimeoutMs * 3L), TimeUnit.MILLISECONDS)
+        .build()
+
+    @Volatile
+    private var unreachableUrl: String? = null
+
+    @Volatile
+    private var unreachableUntilMs: Long = 0L
+
+    /** Clears the unreachable-host cooldown (call when settings change or user taps Test Connection). */
+    fun clearReachabilityCache() {
+        unreachableUrl = null
+        unreachableUntilMs = 0L
     }
 
     suspend fun generateReply(userText: String, settings: CompanionSettings): TessReply =
@@ -76,11 +104,11 @@ class TessBrain(
                 BackendMode.OFFLINE_ONLY ->
                     composeOfflineReply(clean, savedNote) to "Offline"
                 BackendMode.TALKINGTESS_GATEWAY ->
-                    postGatewayChat(clean, settings) to "TalkingTess Gateway"
+                    postGatewayChat(clean, settings, httpClient) to "TalkingTess Gateway"
                 BackendMode.OLLAMA_DIRECT ->
-                    postOllamaChat(clean, settings) to "Ollama (${settings.modelName})"
+                    postOllamaChat(clean, settings, httpClient) to "Ollama (${settings.modelName})"
                 BackendMode.OPENAI_COMPATIBLE ->
-                    postOpenAiChat(clean, settings) to "Self-Hosted (${settings.modelName})"
+                    postOpenAiChat(clean, settings, httpClient) to "Self-Hosted (${settings.modelName})"
                 BackendMode.AUTO_SMART ->
                     tryRemoteAuto(clean, settings) ?: (composeOfflineReply(clean, savedNote) to "Offline")
             }
@@ -92,6 +120,7 @@ class TessBrain(
 
     suspend fun testConnection(settings: CompanionSettings): BackendHealth =
         withContext(Dispatchers.IO) {
+            clearReachabilityCache()
             if (settings.backendMode == BackendMode.OFFLINE_ONLY) {
                 return@withContext BackendHealth(true, "Standalone offline mode active", false)
             }
@@ -101,12 +130,13 @@ class TessBrain(
             }
             runCatching {
                 val req = withAuth(Request.Builder().url("$base/status").get(), settings).build()
-                httpClient.newCall(req).execute().use { resp ->
+                autoHttpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val json = JSONObject(resp.body?.string().orEmpty())
                         if (json.has("voice") || json.optString("application") == "TalkingTess") {
                             val voiceOk = json.optBoolean("voice", false)
                             val model = json.optString("model", "local")
+                            TessDiagnostics.record("NET", "Gateway reachable ($model voice=$voiceOk)")
                             return@withContext BackendHealth(
                                 true,
                                 "TalkingTess server connected ($model${if (voiceOk) " · Voice ready" else ""})",
@@ -115,20 +145,32 @@ class TessBrain(
                         }
                     }
                 }
+            }.onFailure { err ->
+                if (isConnectionFailure(err)) {
+                    markUnreachable(base, err)
+                    return@withContext BackendHealth(false, "Server unreachable at $base (offline companion active)")
+                }
             }
             runCatching {
                 val req = withAuth(Request.Builder().url("$base/api/tags").get(), settings).build()
-                httpClient.newCall(req).execute().use { resp ->
+                autoHttpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val count = JSONObject(resp.body?.string().orEmpty()).optJSONArray("models")?.length() ?: 0
+                        TessDiagnostics.record("NET", "Ollama reachable ($count models)")
                         return@withContext BackendHealth(true, "Ollama connected ($count local model(s))", false)
                     }
+                }
+            }.onFailure { err ->
+                if (isConnectionFailure(err)) {
+                    markUnreachable(base, err)
+                    return@withContext BackendHealth(false, "Server unreachable at $base (offline companion active)")
                 }
             }
             runCatching {
                 val req = withAuth(Request.Builder().url("$base/v1/models").get(), settings).build()
-                httpClient.newCall(req).execute().use { resp ->
+                autoHttpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
+                        TessDiagnostics.record("NET", "OpenAI-compatible API reachable")
                         return@withContext BackendHealth(true, "Self-hosted API reachable", false)
                     }
                 }
@@ -140,41 +182,79 @@ class TessBrain(
         withContext(Dispatchers.IO) {
             val base = cleanUrl(settings.serverUrl)
             if (base.isEmpty()) return@withContext null
+            if (isInCooldown(base)) return@withContext null
             runCatching {
                 val body = JSONObject().put("text", text.take(1000)).toString()
                 val req = withAuth(
                     Request.Builder().url("$base/speak").post(body.toRequestBody(JSON_TYPE)),
                     settings,
                 ).build()
-                httpClient.newCall(req).execute().use { resp ->
+                autoHttpClient.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) resp.body?.bytes()?.takeIf { it.size > 44 } else null
                 }
             }.getOrNull()
         }
 
+    private fun isInCooldown(base: String): Boolean =
+        base == unreachableUrl && clockMs() < unreachableUntilMs
+
+    private fun markUnreachable(base: String, err: Throwable) {
+        unreachableUrl = base
+        unreachableUntilMs = clockMs() + unreachableCooldownMs
+        TessDiagnostics.record("NET", "Backend unreachable ($base): ${err.javaClass.simpleName}; offline cooldown ${unreachableCooldownMs / 1000}s")
+    }
+
+    private fun isConnectionFailure(t: Throwable): Boolean =
+        t is ConnectException ||
+            t is SocketTimeoutException ||
+            t is NoRouteToHostException ||
+            t is UnknownHostException ||
+            (t is IOException && t.message?.contains("canceled", ignoreCase = true) == true)
+
     private fun tryRemoteAuto(userText: String, settings: CompanionSettings): Pair<String, String>? {
         val base = cleanUrl(settings.serverUrl)
         if (base.isEmpty()) return null
-        if (base.endsWith(":8765") || base.endsWith(":8766") || base.contains(".ts.net")) {
-            runCatching { return postGatewayChat(userText, settings) to "TalkingTess Gateway" }
+        if (isInCooldown(base)) return null
+
+        // Ordered best-guess attempts without duplicate endpoint calls on dead hosts.
+        val attempts: List<() -> Pair<String, String>> = when {
+            base.endsWith(":8765") || base.endsWith(":8766") || base.contains(".ts.net") -> listOf(
+                { postGatewayChat(userText, settings, autoHttpClient) to "TalkingTess Gateway" },
+            )
+            base.endsWith(":11434") -> listOf(
+                { postOllamaChat(userText, settings, autoHttpClient) to "Ollama (${settings.modelName})" },
+            )
+            else -> listOf(
+                { postGatewayChat(userText, settings, autoHttpClient) to "TalkingTess Gateway" },
+                { postOllamaChat(userText, settings, autoHttpClient) to "Ollama (${settings.modelName})" },
+                { postOpenAiChat(userText, settings, autoHttpClient) to "Self-Hosted (${settings.modelName})" },
+            )
         }
-        if (base.endsWith(":11434")) {
-            runCatching { return postOllamaChat(userText, settings) to "Ollama (${settings.modelName})" }
+
+        for (attempt in attempts) {
+            try {
+                val res = attempt()
+                clearReachabilityCache()
+                return res
+            } catch (t: Throwable) {
+                if (isConnectionFailure(t)) {
+                    markUnreachable(base, t)
+                    return null
+                }
+                TessDiagnostics.record("NET-WARN", "Auto endpoint failed (${t.javaClass.simpleName}: ${t.message})")
+            }
         }
-        runCatching { return postGatewayChat(userText, settings) to "TalkingTess Gateway" }
-        runCatching { return postOllamaChat(userText, settings) to "Ollama (${settings.modelName})" }
-        runCatching { return postOpenAiChat(userText, settings) to "Self-Hosted (${settings.modelName})" }
         return null
     }
 
-    private fun postGatewayChat(userText: String, settings: CompanionSettings): String {
+    private fun postGatewayChat(userText: String, settings: CompanionSettings, client: OkHttpClient): String {
         val base = cleanUrl(settings.serverUrl)
         val payload = JSONObject().put("text", userText).toString()
         val req = withAuth(
             Request.Builder().url("$base/chat").post(payload.toRequestBody(JSON_TYPE)),
             settings,
         ).build()
-        httpClient.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Gateway HTTP ${resp.code}")
             val reply = JSONObject(raw).optString("reply", "").trim()
@@ -183,7 +263,7 @@ class TessBrain(
         }
     }
 
-    private fun postOllamaChat(userText: String, settings: CompanionSettings): String {
+    private fun postOllamaChat(userText: String, settings: CompanionSettings, client: OkHttpClient): String {
         val base = cleanUrl(settings.serverUrl)
         val payload = JSONObject()
             .put("model", settings.modelName.ifBlank { "qwen2.5:7b" })
@@ -195,7 +275,7 @@ class TessBrain(
             Request.Builder().url("$base/api/chat").post(payload.toRequestBody(JSON_TYPE)),
             settings,
         ).build()
-        httpClient.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Ollama HTTP ${resp.code}")
             val reply = JSONObject(raw).getJSONObject("message").getString("content").trim()
@@ -204,7 +284,7 @@ class TessBrain(
         }
     }
 
-    private fun postOpenAiChat(userText: String, settings: CompanionSettings): String {
+    private fun postOpenAiChat(userText: String, settings: CompanionSettings, client: OkHttpClient): String {
         val base = cleanUrl(settings.serverUrl)
         val payload = JSONObject()
             .put("model", settings.modelName.ifBlank { "local-model" })
@@ -215,7 +295,7 @@ class TessBrain(
             Request.Builder().url("$base/v1/chat/completions").post(payload.toRequestBody(JSON_TYPE)),
             settings,
         ).build()
-        httpClient.newCall(req).execute().use { resp ->
+        client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Server HTTP ${resp.code}")
             val reply = JSONObject(raw)
@@ -268,18 +348,26 @@ class TessBrain(
                     "I have ${notes.size} local notes saved, including: $sample."
                 }
             }
-            listOf("hello", "hi", "hey", "good morning", "good evening").any { lower == it || lower.startsWith("$it ") } ->
+            listOf("hello", "hi", "hey", "good morning", "good evening", "good afternoon").any {
+                lower == it || lower.startsWith("$it ") || lower.startsWith("$it,") || lower.startsWith("$it!")
+            } ->
                 "Hey! So good to see you. How is your day going?"
-            listOf("joke", "funny", "laugh").any { lower.contains(it) } ->
+            listOf("joke", "funny", "laugh", "make me smile").any { lower.contains(it) } ->
                 "Haha, alright — why did the 3D shader bring a mirror to lunch? It was still working through its reflections!"
-            listOf("how are you", "how's it going").any { lower.contains(it) } ->
-                "I'm doing wonderfully, right here and ready to talk. What's on your mind?"
+            listOf("how are you", "how's it going", "how are things", "what's up").any { lower.contains(it) } ->
+                "I'm doing wonderfully, right here and happy to chat. What's on your mind?"
+            listOf("thank you", "thanks").any { lower.contains(it) } ->
+                "Always! I'm glad I could help. What else is going on today?"
             listOf("tired", "stressed", "rough day", "hard day", "sad", "overwhelmed").any { lower.contains(it) } ->
                 "I'm really sorry it's been such a heavy day. Take a slow breath — I'm right here if you want to talk it through."
+            listOf("happy", "awesome", "great", "excited", "good news").any { lower.contains(it) } ->
+                "Oh, I love hearing that! Tell me all about it."
             lower.contains("who are you") || lower.contains("your name") ->
                 "I'm Tess, your local-first AI companion. Right now I'm running standalone on your device, and you can link me to your local Ollama or TalkingTess PC anytime in Settings."
+            lower.contains("can you hear") || lower.contains("voice") || lower.contains("speak") ->
+                "I'm speaking right through your device's local voice engine! If anything sounds quiet, check your media volume or tap Test Voice in Settings."
             lower.endsWith("?") ->
-                "That's a thoughtful question! Connect your local Ollama or TalkingTess desktop in Settings for full LLM reasoning, or let's keep chatting right here."
+                "That's a really thoughtful question! Connect your local Ollama or TalkingTess desktop in Settings for full LLM reasoning, or we can keep chatting right here."
             else ->
                 "I hear you — tell me a bit more about that. I'm listening right here."
         }

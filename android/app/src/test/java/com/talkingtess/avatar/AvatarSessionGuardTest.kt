@@ -56,4 +56,35 @@ class AvatarSessionGuardTest {
         assertFalse(guard.finish(clean = true))
         assertFalse(store.pending)
     }
+
+    @Test fun backgroundSuspendClearsMarkerAndResumeReArmsIt() {
+        val store = Store()
+        val guard = store.guard()
+        assertTrue(guard.begin())
+        assertTrue(store.pending)
+
+        // Clean backgrounding clears marker so OS low-memory kill isn't mistaken for GPU crash
+        assertTrue(guard.suspendForBackground())
+        assertFalse(store.pending)
+        assertFalse(guard.suspendForBackground()) // idempotent
+
+        // Reopening re-arms marker before native frames resume
+        assertTrue(guard.resumeFromBackground())
+        assertTrue(store.pending)
+        // A crash after resuming foreground must be flagged on next launch
+        assertTrue(store.guard().wasInterrupted)
+
+        assertTrue(guard.finish(clean = true))
+        assertFalse(store.pending)
+    }
+
+    @Test fun resumeStorageFailureDropsOwnershipAndStaysSafe() {
+        val store = Store()
+        val guard = store.guard()
+        assertTrue(guard.begin())
+        assertTrue(guard.suspendForBackground())
+        store.writable = false
+        assertFalse(guard.resumeFromBackground())
+        assertFalse(guard.finish(clean = true))
+    }
 }

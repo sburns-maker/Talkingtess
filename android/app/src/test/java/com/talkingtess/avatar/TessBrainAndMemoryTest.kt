@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.ServerSocket
 
 class TessBrainAndMemoryTest {
 
@@ -85,5 +86,42 @@ class TessBrainAndMemoryTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun autoSmartFallsBackOfflineQuicklyAndCachesUnreachableHost() = runTest {
+        val repo = InMemoryTessRepository()
+        // Pick an ephemeral localhost port and close it so connections refuse immediately
+        val deadPort = ServerSocket(0).use { it.localPort }
+        var now = 1_000L
+        val brain = TessBrain(
+            memory = repo,
+            autoConnectTimeoutMs = 400L,
+            unreachableCooldownMs = 30_000L,
+            clockMs = { now },
+        )
+        val settings = CompanionSettings(
+            backendMode = BackendMode.AUTO_SMART,
+            serverUrl = "http://127.0.0.1:$deadPort",
+        )
+
+        val t0 = System.nanoTime()
+        val first = brain.generateReply("Hello Tess!", settings)
+        val firstMs = (System.nanoTime() - t0) / 1_000_000L
+        assertEquals("Offline", first.sourceLabel)
+        assertTrue("Expected fast offline fallback, took ${firstMs}ms", firstMs < 2000L)
+
+        // Second turn within cooldown must return instantaneously without network probing
+        val t1 = System.nanoTime()
+        val second = brain.generateReply("How are you?", settings)
+        val secondMs = (System.nanoTime() - t1) / 1_000_000L
+        assertEquals("Offline", second.sourceLabel)
+        assertTrue("Expected cached instant fallback, took ${secondMs}ms", secondMs < 150L)
+
+        // Clearing cache forces fresh probe; advancing clock also expires cooldown
+        now += 31_000L
+        val third = brain.generateReply("Tell me a joke", settings)
+        assertEquals("Offline", third.sourceLabel)
+        assertEquals(Emotion.LAUGHING, third.emotion)
     }
 }

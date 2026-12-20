@@ -369,7 +369,7 @@ class FacialAnimationController(
 
         val leftEyeYaw = (gazeYaw + eyeContactCompYaw - convergence).coerceIn(-0.28f, 0.28f)
         val rightEyeYaw = (gazeYaw + eyeContactCompYaw + convergence).coerceIn(-0.28f, 0.28f)
-        val eyePitch = (gazePitch + eyeContactCompPitch).coerceIn(-0.20f, 0.20f)
+        val eyePitch = (gazePitch + eyeContactCompPitch - 0.028f).coerceIn(-0.20f, 0.20f)
 
         // Step all 53 critically-damped blendshape springs
         for (i in 0 until BlendshapeIndex.COUNT) {

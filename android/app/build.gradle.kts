@@ -19,15 +19,15 @@ android {
         applicationId = "com.talkingtess.avatar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20002
-        versionName = "2.0.1"
+        versionCode = 20004
+        versionName = "2.0.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += (project.findProperty("tessAbis") as String? ?: "arm64-v8a,armeabi-v7a").split(",")
         }
     }
 
