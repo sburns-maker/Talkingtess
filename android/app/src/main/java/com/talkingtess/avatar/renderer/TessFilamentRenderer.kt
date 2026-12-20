@@ -26,15 +26,12 @@ import com.google.android.filament.gltfio.FilamentAsset
 import com.google.android.filament.gltfio.Gltfio
 import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
-import com.google.android.filament.utils.Utils
 import com.talkingtess.avatar.animation.AvatarPose
 import com.talkingtess.avatar.animation.BlendshapeIndex
 import java.nio.ByteBuffer
-import kotlin.math.cos
-import kotlin.math.sin
 
 /**
- * Hardware-accelerated Google Filament 1.82.0 PBR 3D avatar renderer.
+ * Hardware-accelerated Google Filament 1.56.0 PBR 3D avatar renderer.
  *
  * Renders Tess's rigged glTF 2.0 / GLB model (assets/models/tess_v2.glb) with:
  *  - Translucent swapchain composited over the sunlit bokeh video-call room
@@ -46,16 +43,15 @@ class TessFilamentRenderer(
     private val context: Context,
     private val onPoseProvider: (dtSec: Float) -> AvatarPose,
     private val onFpsSample: (fps: Int) -> Unit = {},
+    private val onFirstFrame: () -> Unit = {},
+    private val onSurfaceLost: () -> Unit = {},
+    private val onFailure: (String) -> Unit = {},
 ) : TextureView.SurfaceTextureListener, Choreographer.FrameCallback {
 
     companion object {
         private const val TAG = "TessFilamentRenderer"
         private const val MODEL_ASSET_PATH = "models/tess_v2.glb"
 
-        init {
-            Utils.init()
-            Gltfio.init()
-        }
     }
 
     private var engine: Engine? = null
@@ -63,6 +59,7 @@ class TessFilamentRenderer(
     private var scene: Scene? = null
     private var view: View? = null
     private var camera: Camera? = null
+    private var colorGrading: ColorGrading? = null
     @Entity private var cameraEntity: Int = 0
     private var swapChain: SwapChain? = null
     private var surface: Surface? = null
@@ -96,6 +93,11 @@ class TessFilamentRenderer(
     private val tmpDelta = FloatArray(16)
     private val tmpResult = FloatArray(16)
 
+    private var attachedView: TextureView? = null
+    private var initialized = false
+    private var failed = false
+    private var cleanupFailed = false
+    private var firstFrame = true
     private var running = false
     private var lastFrameNanos = 0L
     private var fpsFrameCount = 0
@@ -104,6 +106,8 @@ class TessFilamentRenderer(
     private var surfaceHeight = 1
 
     fun attachTo(textureView: TextureView) {
+        check(attachedView == null) { "Renderer already attached" }
+        attachedView = textureView
         textureView.isOpaque = false
         textureView.surfaceTextureListener = this
         if (textureView.isAvailable && textureView.surfaceTexture != null) {
@@ -118,25 +122,33 @@ class TessFilamentRenderer(
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
         surfaceWidth = width.coerceAtLeast(1)
         surfaceHeight = height.coerceAtLeast(1)
-        initEngine(st)
-        startLoop()
+        if (failed || initialized) return
+        if (initEngine(st)) startLoop()
     }
 
     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
         surfaceWidth = width.coerceAtLeast(1)
         surfaceHeight = height.coerceAtLeast(1)
-        updateViewportAndCamera(surfaceWidth, surfaceHeight)
+        if (!initialized || failed) return
+        try {
+            updateViewportAndCamera(surfaceWidth, surfaceHeight)
+        } catch (t: RuntimeException) {
+            reportFailure("resize", t)
+        } catch (t: LinkageError) {
+            reportFailure("resize", t)
+        }
     }
 
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-        destroy()
+        onSurfaceLost()
+        if (!destroy()) reportFailure("surface teardown", IllegalStateException("Renderer cleanup incomplete"))
         return true
     }
 
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
 
     fun startLoop() {
-        if (running) return
+        if (running || !initialized || failed) return
         running = true
         lastFrameNanos = 0L
         fpsFrameCount = 0
@@ -150,13 +162,22 @@ class TessFilamentRenderer(
     }
 
     override fun doFrame(frameTimeNanos: Long) {
-        if (!running) return
-        Choreographer.getInstance().postFrameCallback(this)
+        if (!running || !initialized || failed) return
+        try {
+            renderFrame(frameTimeNanos)
+        } catch (t: RuntimeException) {
+            reportFailure("frame", t)
+        } catch (t: LinkageError) {
+            reportFailure("frame", t)
+        }
+        if (running) Choreographer.getInstance().postFrameCallback(this)
+    }
 
-        val eng = engine ?: return
-        val rend = renderer ?: return
-        val sc = swapChain ?: return
-        val vw = view ?: return
+    private fun renderFrame(frameTimeNanos: Long) {
+        val eng = checkNotNull(engine)
+        val rend = checkNotNull(renderer)
+        val sc = checkNotNull(swapChain)
+        val vw = checkNotNull(view)
 
         val dtSec = if (lastFrameNanos == 0L) {
             1f / 60f
@@ -171,8 +192,15 @@ class TessFilamentRenderer(
 
         // 2. Render frame cleanly
         if (rend.beginFrame(sc, frameTimeNanos)) {
-            rend.render(vw)
-            rend.endFrame()
+            try {
+                rend.render(vw)
+            } finally {
+                rend.endFrame()
+            }
+            if (firstFrame) {
+                firstFrame = false
+                onFirstFrame()
+            }
         }
 
         // 3. Report live FPS once per second
@@ -186,12 +214,23 @@ class TessFilamentRenderer(
         }
     }
 
-    private fun initEngine(st: SurfaceTexture) {
-        if (engine != null) return
-        try {
+    private fun reportFailure(stage: String, cause: Throwable) {
+        pauseLoop()
+        if (failed) return
+        failed = true
+        Log.e(TAG, "3D avatar failed during $stage", cause)
+        onFailure("3D avatar unavailable ($stage). Chat and voice are still available.")
+    }
+
+    private fun initEngine(st: SurfaceTexture): Boolean {
+        if (engine != null) return initialized
+        return try {
+            // No native library loads in the class initializer or before user opt-in.
+            Gltfio.init()
             val eng = Engine.create()
             engine = eng
-            renderer = eng.createRenderer().apply {
+            renderer = eng.createRenderer()
+            renderer!!.apply {
                 clearOptions = Renderer.ClearOptions().apply {
                     clear = true
                     clearColor = floatArrayOf(0f, 0f, 0f, 0f)
@@ -199,18 +238,22 @@ class TessFilamentRenderer(
             }
             scene = eng.createScene()
             cameraEntity = EntityManager.get().create()
-            camera = eng.createCamera(cameraEntity).apply {
+            camera = eng.createCamera(cameraEntity)
+            camera!!.apply {
                 setExposure(16f, 1f / 125f, 100f)
             }
-            view = eng.createView().apply {
+            // Hold each owned resource immediately, including on partial initialization.
+            view = eng.createView()
+            view!!.apply {
                 scene = this@TessFilamentRenderer.scene
                 camera = this@TessFilamentRenderer.camera
                 blendMode = View.BlendMode.TRANSLUCENT
                 antiAliasing = View.AntiAliasing.FXAA
                 dithering = View.Dithering.TEMPORAL
-                colorGrading = ColorGrading.Builder()
+                this@TessFilamentRenderer.colorGrading = ColorGrading.Builder()
                     .toneMapper(ToneMapper.Agx())
                     .build(eng)
+                setColorGrading(this@TessFilamentRenderer.colorGrading)
             }
 
             surface = Surface(st)
@@ -219,9 +262,16 @@ class TessFilamentRenderer(
             setupStudioLighting(eng, scene!!)
             loadTessAvatarAsset(eng, scene!!)
             updateViewportAndCamera(surfaceWidth, surfaceHeight)
+            initialized = true
+            firstFrame = true
             Log.i(TAG, "Filament PBR renderer initialized cleanly (${surfaceWidth}x${surfaceHeight})")
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to initialize Filament engine", t)
+            true
+        } catch (t: Exception) {
+            reportFailure("initialization", t)
+            false
+        } catch (t: LinkageError) {
+            reportFailure("native library loading", t)
+            false
         }
     }
 
@@ -249,6 +299,7 @@ class TessFilamentRenderer(
 
         // 2. Primary Window Key Light (upper right-front, matching studio_backdrop.jpg sunlit window!)
         val key = EntityManager.get().create()
+        lightEntities.add(key)
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
             .color(1.0f, 0.96f, 0.92f)
             .intensity(78_000f)
@@ -256,10 +307,10 @@ class TessFilamentRenderer(
             .castShadows(true)
             .build(eng, key)
         sc.addEntity(key)
-        lightEntities.add(key)
 
         // 3. Soft Cool Ambient Fill Light (left-front, preserves fair cool-toned complexion)
         val fill = EntityManager.get().create()
+        lightEntities.add(fill)
         LightManager.Builder(LightManager.Type.POINT)
             .color(0.88f, 0.94f, 1.0f)
             .intensity(36_000f)
@@ -267,10 +318,10 @@ class TessFilamentRenderer(
             .falloff(3.2f)
             .build(eng, fill)
         sc.addEntity(fill)
-        lightEntities.add(fill)
 
         // 4. Hair Separation Rim Light (upper rear-right halo separating pale blonde hair from backdrop)
         val rim = EntityManager.get().create()
+        lightEntities.add(rim)
         LightManager.Builder(LightManager.Type.POINT)
             .color(1.0f, 0.95f, 0.86f)
             .intensity(52_000f)
@@ -278,10 +329,10 @@ class TessFilamentRenderer(
             .falloff(3.0f)
             .build(eng, rim)
         sc.addEntity(rim)
-        lightEntities.add(rim)
 
         // 5. Dedicated Soft Cornea Catchlight (brings her blue-green eyes alive!)
         val catchLight = EntityManager.get().create()
+        lightEntities.add(catchLight)
         LightManager.Builder(LightManager.Type.POINT)
             .color(1.0f, 0.99f, 0.97f)
             .intensity(11_000f)
@@ -289,7 +340,6 @@ class TessFilamentRenderer(
             .falloff(2.0f)
             .build(eng, catchLight)
         sc.addEntity(catchLight)
-        lightEntities.add(catchLight)
     }
 
     private fun loadTessAvatarAsset(eng: Engine, sc: Scene) {
@@ -304,10 +354,9 @@ class TessFilamentRenderer(
 
         val asset = assetLoader!!.createAsset(buffer)
             ?: throw IllegalStateException("Could not parse $MODEL_ASSET_PATH")
-        resourceLoader!!.loadResources(asset)
-        asset.releaseSourceData()
-        sc.addEntities(asset.entities)
         filamentAsset = asset
+        resourceLoader!!.loadResources(asset)
+        sc.addEntities(asset.entities)
 
         // Bind all morph-target renderable entities by glTF morph target name
         morphBindings.clear()
@@ -342,6 +391,8 @@ class TessFilamentRenderer(
         boneHead = bindBone("Head")
         boneLeftEye = bindBone("LeftEye")
         boneRightEye = bindBone("RightEye")
+        // Bind the names and rest transforms before discarding source data.
+        asset.releaseSourceData()
         Log.i(
             TAG,
             "Bound skeleton bones: Chest=${boneChest != null}, Neck=${boneNeck != null}, " +
@@ -441,46 +492,87 @@ class TessFilamentRenderer(
         )
     }
 
-    fun destroy() {
-        pauseLoop()
-        val eng = engine ?: return
-        val sc = scene
-        filamentAsset?.let { asset ->
-            sc?.removeEntities(asset.entities)
-            assetLoader?.destroyAsset(asset)
-        }
-        filamentAsset = null
-        lightEntities.forEach { e ->
-            sc?.removeEntity(e)
-            eng.destroyEntity(e)
-            EntityManager.get().destroy(e)
-        }
-        lightEntities.clear()
-        indirectLight?.let { eng.destroyIndirectLight(it) }
-        indirectLight = null
-        resourceLoader?.destroy()
-        assetLoader?.destroy()
-        materialProvider?.destroyMaterials()
-        materialProvider?.destroy()
-        view?.let { eng.destroyView(it) }
-        scene?.let { eng.destroyScene(it) }
-        renderer?.let { eng.destroyRenderer(it) }
-        if (cameraEntity != 0) {
-            eng.destroyCameraComponent(cameraEntity)
-            EntityManager.get().destroy(cameraEntity)
-            cameraEntity = 0
-        }
-        swapChain?.let { eng.destroySwapChain(it) }
-        surface?.release()
-        eng.destroy()
+    /** Called when the AndroidView leaves composition, before releasing its native window. */
+    fun detach(): Boolean {
+        attachedView?.let { if (it.surfaceTextureListener === this) it.surfaceTextureListener = null }
+        attachedView = null
+        return destroy()
+    }
 
-        swapChain = null
-        surface = null
-        view = null
-        scene = null
-        renderer = null
-        camera = null
-        engine = null
-        morphBindings.clear()
+    private fun destroy(): Boolean {
+        pauseLoop()
+        initialized = false
+        val eng = engine ?: return !cleanupFailed
+        try {
+            // Filament's transparent-view sample explicitly waits for the driver before
+            // Android is allowed to release the SurfaceTexture.
+            swapChain?.let {
+                eng.destroySwapChain(it)
+                eng.flushAndWait()
+            }
+            swapChain = null
+
+            view?.let {
+                it.setScene(null)
+                it.setCamera(null)
+                it.setColorGrading(null)
+                eng.destroyView(it)
+            }
+            colorGrading?.let { eng.destroyColorGrading(it) }
+
+            val sc = scene
+            filamentAsset?.let { asset ->
+                sc?.removeEntities(asset.entities)
+                assetLoader?.destroyAsset(asset)
+            }
+            lightEntities.forEach { e ->
+                sc?.removeEntity(e)
+                eng.destroyEntity(e)
+                EntityManager.get().destroy(e)
+            }
+            sc?.setIndirectLight(null)
+            indirectLight?.let { eng.destroyIndirectLight(it) }
+            resourceLoader?.destroy()
+            assetLoader?.destroy()
+            materialProvider?.destroyMaterials()
+            materialProvider?.destroy()
+            scene?.let { eng.destroyScene(it) }
+            renderer?.let { eng.destroyRenderer(it) }
+            if (cameraEntity != 0) {
+                if (camera != null) eng.destroyCameraComponent(cameraEntity)
+                EntityManager.get().destroy(cameraEntity)
+            }
+            eng.destroy()
+        } catch (t: RuntimeException) {
+            cleanupFailed = true
+            Log.e(TAG, "3D avatar cleanup incomplete", t)
+        } catch (t: LinkageError) {
+            cleanupFailed = true
+            Log.e(TAG, "3D avatar cleanup incomplete", t)
+        } finally {
+            surface?.release()
+            swapChain = null
+            surface = null
+            view = null
+            scene = null
+            renderer = null
+            camera = null
+            cameraEntity = 0
+            colorGrading = null
+            engine = null
+            filamentAsset = null
+            indirectLight = null
+            resourceLoader = null
+            assetLoader = null
+            materialProvider = null
+            lightEntities.clear()
+            morphBindings.clear()
+            boneChest = null
+            boneNeck = null
+            boneHead = null
+            boneLeftEye = null
+            boneRightEye = null
+        }
+        return !cleanupFailed
     }
 }

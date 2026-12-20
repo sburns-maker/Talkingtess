@@ -1,5 +1,6 @@
 package com.talkingtess.avatar.ui
 
+import android.content.Context
 import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -91,6 +92,7 @@ import com.talkingtess.avatar.animation.ConversationPhase
 import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
+import com.talkingtess.avatar.renderer.AvatarSessionGuard
 import com.talkingtess.avatar.renderer.TessFilamentRenderer
 
 private val GlassDark = Color(0xA6101720)
@@ -116,16 +118,24 @@ fun VideoCallScreen(
     var showSettingsSheet by remember { mutableStateOf(false) }
     var draftMessage by remember { mutableStateOf("") }
 
-    val filamentRenderer = remember(context) {
-        TessFilamentRenderer(
-            context = context,
-            onPoseProvider = { dt -> viewModel.stepAnimationFrame(dt) },
-            onFpsSample = { fps -> viewModel.updateFps(fps) },
+    // Always open in the safe portrait mode. A native GPU abort cannot be handled
+    // by Kotlin, so never create a renderer or retry one automatically on launch.
+    val avatarGuard = remember(context) {
+        val prefs = context.getSharedPreferences("tess_avatar_session", Context.MODE_PRIVATE)
+        AvatarSessionGuard(
+            readPending = { prefs.getBoolean("pending", false) },
+            writePending = { pending ->
+                runCatching { prefs.edit().putBoolean("pending", pending).commit() }.getOrDefault(false)
+            },
         )
     }
-
-    DisposableEffect(filamentRenderer) {
-        onDispose { filamentRenderer.destroy() }
+    var avatarEnabled by remember { mutableStateOf(false) }
+    var avatarReady by remember { mutableStateOf(false) }
+    var avatarMessage by remember {
+        mutableStateOf(
+            if (avatarGuard.wasInterrupted) "Previous 3D session did not close cleanly. Portrait mode is active."
+            else null
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF10151C))) {
@@ -151,19 +161,48 @@ fun VideoCallScreen(
                 )
         )
 
-        // 2. Full-Bleed Hardware-Accelerated Google Filament PBR 3D Avatar Viewport
-        AndroidView(
-            factory = { ctx ->
-                TextureView(ctx).also { tv ->
-                    filamentRenderer.attachTo(tv)
+        // Canonical still portrait from the packaged avatar showcase, not a GPU renderer.
+        // Keep it visible while the optional native surface warms up.
+        if (!avatarReady) {
+            Image(
+                painter = painterResource(R.drawable.tess_safe_portrait),
+                contentDescription = "Tess portrait",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (avatarEnabled) {
+            val filamentRenderer = remember(context) {
+                TessFilamentRenderer(
+                    context = context,
+                    onPoseProvider = { dt -> viewModel.stepAnimationFrame(dt) },
+                    onFpsSample = { fps -> viewModel.updateFps(fps) },
+                    onFirstFrame = { avatarReady = true },
+                    onSurfaceLost = { avatarReady = false },
+                    onFailure = { message ->
+                        avatarMessage = message
+                        avatarReady = false
+                        avatarEnabled = false
+                    },
+                )
+            }
+            DisposableEffect(filamentRenderer) {
+                onDispose {
+                    avatarGuard.finish(filamentRenderer.detach())
                 }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+            }
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).also { filamentRenderer.attachTo(it) }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
 
         // 3. Minimalist Translucent Top Video-Call HUD Bar
         TopCallBar(
             state = uiState,
+            avatarReady = avatarReady,
             showExpressions = showExpressionTray,
             onToggleExpressions = { showExpressionTray = !showExpressionTray },
             onOpenMemory = { showMemorySheet = true },
@@ -185,6 +224,48 @@ fun VideoCallScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            // A GPU failure must never take away the chat/voice controls.
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(GlassDark)
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (avatarEnabled && !avatarReady) "Starting 3D…" else if (avatarReady) "3D avatar" else "Portrait mode",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
+                OutlinedButton(onClick = {
+                    if (avatarEnabled) {
+                        avatarReady = false
+                        avatarEnabled = false
+                    } else if (avatarGuard.begin()) {
+                        avatarMessage = null
+                        avatarReady = false
+                        avatarEnabled = true
+                    } else {
+                        avatarMessage = "Could not start a protected 3D session. Portrait mode remains available."
+                    }
+                }) {
+                    Text(if (avatarEnabled) "Use portrait" else "Enable 3D avatar", color = TextPrimary)
+                }
+            }
+            avatarMessage?.let { message ->
+                Text(
+                    text = message,
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GlassDark)
+                        .padding(10.dp),
+                )
+            }
+
             // Optional dismissible error pill
             AnimatedVisibility(visible = uiState.errorBanner != null, enter = fadeIn(), exit = fadeOut()) {
                 uiState.errorBanner?.let { msg ->
@@ -361,6 +442,7 @@ fun VideoCallScreen(
 @Composable
 private fun TopCallBar(
     state: CallUiState,
+    avatarReady: Boolean,
     showExpressions: Boolean,
     onToggleExpressions: () -> Unit,
     onOpenMemory: () -> Unit,
@@ -397,7 +479,7 @@ private fun TopCallBar(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "${state.statusText} · ${state.fps} FPS",
+                    text = if (avatarReady) "${state.statusText} · ${state.fps} FPS" else state.statusText,
                     color = TextSecondary,
                     fontSize = 10.sp,
                 )

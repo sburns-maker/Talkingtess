@@ -32,7 +32,7 @@ data class CallUiState(
     val captionText: String = "Hey — tap the mic or type a message whenever you're ready to talk.",
     val partialTranscript: String = "",
     val micLevel: Float = 0f,
-    val fps: Int = 60,
+    val fps: Int = 0,
     val sourceLabel: String = "Standalone Offline",
     val notes: List<MemoryNote> = emptyList(),
     val history: List<ChatMessage> = emptyList(),

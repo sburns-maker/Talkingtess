@@ -52,46 +52,64 @@ class TessSpeechController(
     private var pendingUtteranceId: String? = null
 
     init {
-        initTts()
+        // Device-specific TTS engine failures must not prevent the chat UI opening.
+        try {
+            initTts()
+        } catch (e: RuntimeException) {
+            ttsReady = false
+            Log.w(TAG, "Local text-to-speech initialization unavailable", e)
+        } catch (e: LinkageError) {
+            ttsReady = false
+            Log.w(TAG, "Local text-to-speech library unavailable", e)
+        }
     }
 
     private fun initTts() {
         tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val engine = tts ?: return@TextToSpeech
-                engine.language = Locale.US
-                selectNaturalFemaleVoice(engine)
-                engine.setPitch(1.04f)
-                engine.setSpeechRate(0.98f)
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        if (utteranceId == pendingUtteranceId && pendingWavCallback == null) {
-                            mainHandler.post {
-                                isSpeaking = true
-                                speakingStartMs = System.currentTimeMillis()
-                                usingMediaPlayer = false
-                                onSpeakingStarted()
+            mainHandler.post {
+                if (status != TextToSpeech.SUCCESS) return@post
+                val engine = tts ?: return@post
+                try {
+                    engine.language = Locale.US
+                    selectNaturalFemaleVoice(engine)
+                    engine.setPitch(1.04f)
+                    engine.setSpeechRate(0.98f)
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            if (utteranceId == pendingUtteranceId && pendingWavCallback == null) {
+                                mainHandler.post {
+                                    isSpeaking = true
+                                    speakingStartMs = System.currentTimeMillis()
+                                    usingMediaPlayer = false
+                                    onSpeakingStarted()
+                                }
                             }
                         }
-                    }
 
-                    override fun onDone(utteranceId: String?) {
-                        val cb = pendingWavCallback
-                        val f = activeTempFile
-                        if (utteranceId == pendingUtteranceId && cb != null && f != null) {
-                            pendingWavCallback = null
-                            mainHandler.post { cb(f) }
-                        } else if (utteranceId == pendingUtteranceId) {
+                        override fun onDone(utteranceId: String?) {
+                            val cb = pendingWavCallback
+                            val f = activeTempFile
+                            if (utteranceId == pendingUtteranceId && cb != null && f != null) {
+                                pendingWavCallback = null
+                                mainHandler.post { cb(f) }
+                            } else if (utteranceId == pendingUtteranceId) {
+                                mainHandler.post { finishSpeaking() }
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
                             mainHandler.post { finishSpeaking() }
                         }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        mainHandler.post { finishSpeaking() }
-                    }
-                })
-                ttsReady = true
+                    })
+                    ttsReady = true
+                } catch (e: RuntimeException) {
+                    ttsReady = false
+                    Log.w(TAG, "Local voice setup unavailable", e)
+                } catch (e: LinkageError) {
+                    ttsReady = false
+                    Log.w(TAG, "Local voice library unavailable", e)
+                }
             }
         }
     }
