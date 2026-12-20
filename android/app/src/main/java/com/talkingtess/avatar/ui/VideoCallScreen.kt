@@ -104,6 +104,10 @@ import com.talkingtess.avatar.TessViewModel
 import com.talkingtess.avatar.animation.ConversationPhase
 import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
+import com.talkingtess.avatar.llm.LlmPerformanceStats
+import com.talkingtess.avatar.llm.LocalModelCatalog
+import com.talkingtess.avatar.llm.ModelDownloadState
+import com.talkingtess.avatar.llm.ModelDownloadStatus
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.renderer.AvatarSessionGuard
@@ -124,12 +128,15 @@ fun VideoCallScreen(
     onRequestMicPermissionAndTalk: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val modelStates by viewModel.modelDownloadStates.collectAsState()
+    val llmStats by viewModel.llmStats.collectAsState()
     val context = LocalContext.current
 
     var showTextComposer by remember { mutableStateOf(false) }
     var showExpressionTray by remember { mutableStateOf(false) }
     var showMemorySheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showModelManagerSheet by remember { mutableStateOf(false) }
     var draftMessage by remember { mutableStateOf("") }
 
     // Always open in the safe portrait mode. A native GPU abort cannot be handled
@@ -501,13 +508,39 @@ fun VideoCallScreen(
         ) {
             SettingsSheet(
                 state = uiState,
+                modelStates = modelStates,
+                llmStats = llmStats,
+                deviceSnapshot = viewModel.deviceSnapshot(),
                 diagnosticMode = diagnosticMode,
                 avatarEnabled = avatarEnabled,
                 ttsStatus = viewModel.ttsStatusSummary(),
+                onOpenModelManager = { showModelManagerSheet = true },
+                onUnloadLocalModel = { viewModel.unloadLocalModel() },
                 onSelectDiagnosticMode = { diagnosticMode = it },
                 onSaveSettings = { viewModel.updateSettings(it) },
                 onTestConnection = { viewModel.testBackendConnection() },
                 onTestVoice = { viewModel.testVoice() },
+            )
+        }
+    }
+
+    // On-Device Qwen3 Model Manager Sheet
+    if (showModelManagerSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showModelManagerSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF161E29),
+            contentColor = TextPrimary,
+        ) {
+            ModelManagerSheet(
+                selectedModelId = uiState.settings.selectedModelId,
+                downloadStates = modelStates,
+                totalStorageBytes = viewModel.modelStorageUsedBytes(),
+                deviceSnapshot = viewModel.deviceSnapshot(),
+                onSelectModel = { viewModel.selectLocalModel(it) },
+                onStartOrResume = { viewModel.startOrResumeModelDownload(it) },
+                onPause = { viewModel.pauseModelDownload(it) },
+                onDelete = { viewModel.deleteLocalModel(it) },
             )
         }
     }
@@ -851,9 +884,14 @@ private fun MemoryAndHistorySheet(
 @Composable
 private fun SettingsSheet(
     state: CallUiState,
+    modelStates: Map<String, ModelDownloadState>,
+    llmStats: LlmPerformanceStats,
+    deviceSnapshot: com.talkingtess.avatar.llm.DeviceResourceSnapshot,
     diagnosticMode: String,
     avatarEnabled: Boolean,
     ttsStatus: String,
+    onOpenModelManager: () -> Unit,
+    onUnloadLocalModel: () -> Unit,
     onSelectDiagnosticMode: (String) -> Unit,
     onSaveSettings: (CompanionSettings) -> Unit,
     onTestConnection: () -> Unit,
@@ -862,6 +900,17 @@ private fun SettingsSheet(
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
     val diagLogs by TessDiagnostics.logFlow.collectAsState()
     var copiedNotice by remember { mutableStateOf(false) }
+
+    val selectedSpec = LocalModelCatalog.findById(draft.selectedModelId)
+    val selectedState = modelStates[selectedSpec.id]
+    val selectedStatusBadge = when (selectedState?.status) {
+        ModelDownloadStatus.READY -> "Ready · SHA-256 verified"
+        ModelDownloadStatus.DOWNLOADING -> "Downloading ${(selectedState.progress * 100f).toInt()}%"
+        ModelDownloadStatus.PAUSED -> "Paused (${(selectedState.progress * 100f).toInt()}%)"
+        ModelDownloadStatus.VERIFYING -> "Verifying checksum…"
+        ModelDownloadStatus.FAILED -> "Download failed — tap to retry"
+        else -> "Not downloaded yet"
+    }
 
     Column(
         modifier = Modifier
@@ -873,10 +922,38 @@ private fun SettingsSheet(
     ) {
         Text("AI Backend & Call Settings", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
         Text(
-            "Zero mandatory paid APIs. Use standalone offline mode, your TalkingTess PC gateway, local Ollama, or any self-hosted OpenAI-compatible server.",
+            "Zero mandatory paid APIs. Run Qwen3 directly on-device via llama.cpp, automatically prefer local AI, connect a LAN backend, or use basic offline fallback.",
             fontSize = 12.sp,
             color = TextSecondary,
         )
+
+        // Prominent On-Device Model Manager Entry
+        Surface(
+            color = Color(0xFF1F2A38),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, AccentTeal.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Model Manager", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text("${selectedSpec.displayName} · $selectedStatusBadge", fontSize = 11.sp, color = AccentTeal)
+                }
+                Button(
+                    onClick = onOpenModelManager,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF0E1D21)),
+                ) {
+                    Text("Manage", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
 
         // Backend mode chips
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -898,18 +975,20 @@ private fun SettingsSheet(
             }
         }
 
-        if (draft.backendMode != BackendMode.OFFLINE_ONLY) {
+        val showLanFields = draft.backendMode != BackendMode.OFFLINE_ONLY &&
+            draft.backendMode != BackendMode.ON_DEVICE_LOCAL
+        if (showLanFields) {
             OutlinedTextField(
                 value = draft.serverUrl,
                 onValueChange = { draft = draft.copy(serverUrl = it) },
-                label = { Text("Server URL (e.g. http://192.168.1.100:11434 or :8765)") },
+                label = { Text("LAN Server URL (e.g. http://192.168.1.100:11434 or :8765)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = draft.modelName,
                 onValueChange = { draft = draft.copy(modelName = it) },
-                label = { Text("Model name (e.g. qwen2.5:7b)") },
+                label = { Text("LAN model name (e.g. qwen2.5:7b)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -940,6 +1019,12 @@ private fun SettingsSheet(
                 )
             }
         }
+
+        PerformanceDiagnosticsSection(
+            stats = llmStats,
+            deviceSnapshot = deviceSnapshot,
+            onUnloadModel = onUnloadLocalModel,
+        )
 
         HorizontalDivider(color = GlassBorder)
         val context = LocalContext.current

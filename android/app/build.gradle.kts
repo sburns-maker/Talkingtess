@@ -14,20 +14,36 @@ val signingProps = Properties().apply {
 android {
     namespace = "com.talkingtess.avatar"
     compileSdk = 35
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.talkingtess.avatar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20004
-        versionName = "2.0.4"
+        versionCode = 20100
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
         ndk {
-            abiFilters += (project.findProperty("tessAbis") as String? ?: "arm64-v8a,armeabi-v7a").split(",")
+            abiFilters += (project.findProperty("tessAbis") as String? ?: "arm64-v8a").split(",")
+        }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DCMAKE_BUILD_TYPE=Release"
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
         }
     }
 
@@ -78,6 +94,9 @@ android {
         buildConfig = true
     }
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

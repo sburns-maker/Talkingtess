@@ -10,13 +10,22 @@ import com.talkingtess.avatar.animation.AvatarPose
 import com.talkingtess.avatar.animation.ConversationPhase
 import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.animation.FacialAnimationController
+import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.lipsync.LipSyncEngine
+import com.talkingtess.avatar.llm.DeviceResourceMonitor
+import com.talkingtess.avatar.llm.DeviceResourceSnapshot
+import com.talkingtess.avatar.llm.LlmPerformanceStats
+import com.talkingtess.avatar.llm.LocalModelCatalog
+import com.talkingtess.avatar.llm.ModelDownloadManager
+import com.talkingtess.avatar.llm.ModelDownloadState
+import com.talkingtess.avatar.llm.OnDeviceLlmService
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.ChatMessage
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryNote
 import com.talkingtess.avatar.memory.SqliteTessMemoryStore
 import com.talkingtess.avatar.speech.TessSpeechController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,10 +55,16 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     val memoryStore = SqliteTessMemoryStore(application)
     val lipSync = LipSyncEngine()
     val animationController = FacialAnimationController(lipSync)
-    private val brain = TessBrain(memoryStore)
+    val resourceMonitor = DeviceResourceMonitor(application)
+    val downloadManager = ModelDownloadManager(application)
+    val localLlmService = OnDeviceLlmService(application, downloadManager, resourceMonitor)
+    private val brain = TessBrain(memoryStore, localLlm = localLlmService)
 
     private val _uiState = MutableStateFlow(CallUiState())
     val uiState: StateFlow<CallUiState> = _uiState.asStateFlow()
+
+    val modelDownloadStates: StateFlow<Map<String, ModelDownloadState>> = downloadManager.states
+    val llmStats: StateFlow<LlmPerformanceStats> = localLlmService.stats
 
     @Volatile
     private var liveMicLevel: Float = 0f
@@ -71,7 +86,6 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     captionText = partial,
                 )
             }
-            // React subtly with empathetic or curious expression while user is talking
             val hint = EmotionClassifier.inferEmotion(partial)
             if (hint == Emotion.EMPATHETIC || hint == Emotion.LAUGHING || hint == Emotion.CURIOUS) {
                 animationController.setEmotionState(hint, 0.7f)
@@ -122,28 +136,93 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
-        com.talkingtess.avatar.diagnostics.TessDiagnostics.init(application)
+        TessDiagnostics.init(application)
         val loadedSettings = memoryStore.loadSettings()
         animationController.reducedMotion = loadedSettings.reducedMotion
+        localLlmService.syncCatalogStatus(loadedSettings.selectedModelId)
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
                 notes = memoryStore.listNotes(),
                 history = memoryStore.recentHistory(30),
-                sourceLabel = when (loadedSettings.backendMode) {
-                    BackendMode.OFFLINE_ONLY -> "Standalone Offline"
-                    BackendMode.TALKINGTESS_GATEWAY -> "TalkingTess Gateway"
-                    BackendMode.OLLAMA_DIRECT -> "Ollama (${loadedSettings.modelName})"
-                    BackendMode.OPENAI_COMPATIBLE -> "Self-Hosted API"
-                    BackendMode.AUTO_SMART -> "Auto Local + Offline"
-                },
+                sourceLabel = resolveSourceLabel(loadedSettings),
             )
         }
     }
 
-    /**
-     * Called on the Choreographer 60 FPS loop by TessFilamentRenderer.
-     */
+    private fun resolveSourceLabel(settings: CompanionSettings): String {
+        val modelSpec = LocalModelCatalog.findById(settings.selectedModelId)
+        return when (settings.backendMode) {
+            BackendMode.ON_DEVICE_LOCAL ->
+                if (localLlmService.isModelReady(settings.selectedModelId)) {
+                    "On-Device (${modelSpec.displayName})"
+                } else {
+                    "On-Device (No model)"
+                }
+            BackendMode.OFFLINE_ONLY -> "Basic Offline"
+            BackendMode.TALKINGTESS_GATEWAY -> "TalkingTess Gateway"
+            BackendMode.OLLAMA_DIRECT -> "Ollama (${settings.modelName})"
+            BackendMode.OPENAI_COMPATIBLE -> "Self-Hosted API"
+            BackendMode.AUTO_SMART ->
+                if (localLlmService.isModelReady(settings.selectedModelId)) {
+                    "Auto · ${modelSpec.displayName}"
+                } else {
+                    "Auto · LAN / Offline"
+                }
+        }
+    }
+
+    fun deviceSnapshot(): DeviceResourceSnapshot = resourceMonitor.snapshot()
+
+    fun modelStorageUsedBytes(): Long = downloadManager.totalStorageUsedBytes()
+
+    fun selectLocalModel(modelId: String) {
+        val spec = LocalModelCatalog.findById(modelId)
+        val check = resourceMonitor.checkModelMemoryFit(spec)
+        val updated = _uiState.value.settings.copy(selectedModelId = spec.id)
+        updateSettings(updated)
+        localLlmService.syncCatalogStatus(spec.id)
+        if (!check.fitsComfortably && check.warning != null) {
+            _uiState.update { it.copy(errorBanner = check.warning) }
+        }
+    }
+
+    fun startOrResumeModelDownload(modelId: String) {
+        downloadManager.startOrResumeDownload(modelId)
+    }
+
+    fun pauseModelDownload(modelId: String) {
+        downloadManager.pauseDownload(modelId)
+    }
+
+    fun deleteLocalModel(modelId: String) {
+        downloadManager.deleteModel(modelId) {
+            localLlmService.unloadModelIfMatches(modelId)
+        }
+        val current = _uiState.value.settings
+        localLlmService.syncCatalogStatus(current.selectedModelId)
+        _uiState.update { it.copy(sourceLabel = resolveSourceLabel(current)) }
+    }
+
+    fun unloadLocalModel() {
+        localLlmService.unloadModel()
+    }
+
+    fun onAppForegrounded() {
+        localLlmService.onAppForegrounded()
+    }
+
+    fun onAppBackgrounded() {
+        activeReplyJob?.cancel()
+        localLlmService.onAppBackgrounded()
+        speechController.stopSpeaking()
+    }
+
+    fun onTrimMemory(level: Int) {
+        localLlmService.onTrimMemory(level)
+    }
+
+    /** Called on the Choreographer 60 FPS loop by TessFilamentRenderer. */
     fun stepAnimationFrame(dtSec: Float): AvatarPose {
         val playbackSec = speechController.currentPlaybackTimeSec()
         return animationController.update(
@@ -168,6 +247,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startListening() {
+        localLlmService.cancelGeneration()
         activeReplyJob?.cancel()
         speechController.stopSpeaking()
         animationController.phase = ConversationPhase.LISTENING
@@ -184,6 +264,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAllAudio() {
+        localLlmService.cancelGeneration()
         activeReplyJob?.cancel()
         speechController.stopListening()
         speechController.stopSpeaking()
@@ -200,6 +281,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty()) return
+        localLlmService.cancelGeneration()
         activeReplyJob?.cancel()
         speechController.stopListening()
         speechController.stopSpeaking()
@@ -218,9 +300,37 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val currentSettings = _uiState.value.settings
+        val useStreamingSpeech = currentSettings.speakReplies &&
+            !(currentSettings.preferBackendVoice &&
+                (currentSettings.backendMode == BackendMode.TALKINGTESS_GATEWAY ||
+                    (currentSettings.backendMode == BackendMode.AUTO_SMART && !localLlmService.isModelReady(currentSettings.selectedModelId))))
+
+        if (useStreamingSpeech) {
+            speechController.beginStreamSpeech()
+        }
+
         activeReplyJob = viewModelScope.launch {
             runCatching {
-                brain.generateReply(text, currentSettings)
+                brain.generateReplyStream(
+                    userText = text,
+                    settings = currentSettings,
+                    onVisibleTextUpdate = { partial ->
+                        val clean = partial.trim()
+                        if (clean.isNotEmpty()) {
+                            _uiState.update {
+                                it.copy(
+                                    captionSpeaker = "Tess",
+                                    captionText = clean,
+                                )
+                            }
+                        }
+                    },
+                    onSentenceReady = { sentence ->
+                        if (useStreamingSpeech) {
+                            speechController.enqueueSpeechSentence(sentence)
+                        }
+                    },
+                )
             }.onSuccess { reply ->
                 if (reply.shouldLaugh) {
                     animationController.triggerLaugh(2.2f)
@@ -238,19 +348,20 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                if (currentSettings.speakReplies) {
-                    val gatewayWav = if (currentSettings.preferBackendVoice &&
-                        (currentSettings.backendMode == BackendMode.TALKINGTESS_GATEWAY ||
-                            currentSettings.backendMode == BackendMode.AUTO_SMART)
-                    ) {
-                        brain.fetchGatewaySpeechWav(reply.text, currentSettings)
-                    } else null
+                if (useStreamingSpeech) {
+                    speechController.endStreamSpeech()
+                } else if (currentSettings.speakReplies) {
+                    val gatewayWav = brain.fetchGatewaySpeechWav(reply.text, currentSettings)
                     speechController.speak(reply.text, gatewayWav)
                 } else {
                     animationController.phase = ConversationPhase.IDLE
                     _uiState.update { it.copy(phase = ConversationPhase.IDLE, statusText = "Live · Ready") }
                 }
             }.onFailure { err ->
+                speechController.stopSpeaking()
+                if (err is CancellationException) {
+                    return@onFailure
+                }
                 animationController.phase = ConversationPhase.IDLE
                 animationController.setEmotionState(Emotion.EMPATHETIC, 0.8f)
                 _uiState.update {
@@ -258,7 +369,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                         phase = ConversationPhase.IDLE,
                         emotion = Emotion.EMPATHETIC,
                         statusText = "Live · Ready",
-                        errorBanner = err.message ?: "Could not reach backend server",
+                        errorBanner = err.message ?: "Could not generate response",
                     )
                 }
             }
@@ -317,16 +428,11 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         brain.clearReachabilityCache()
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
+        localLlmService.syncCatalogStatus(updated.selectedModelId)
         _uiState.update {
             it.copy(
                 settings = updated,
-                sourceLabel = when (updated.backendMode) {
-                    BackendMode.OFFLINE_ONLY -> "Standalone Offline"
-                    BackendMode.TALKINGTESS_GATEWAY -> "TalkingTess Gateway"
-                    BackendMode.OLLAMA_DIRECT -> "Ollama (${updated.modelName})"
-                    BackendMode.OPENAI_COMPATIBLE -> "Self-Hosted API"
-                    BackendMode.AUTO_SMART -> "Auto Local + Offline"
-                },
+                sourceLabel = resolveSourceLabel(updated),
             )
         }
     }
@@ -363,6 +469,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         activeReplyJob?.cancel()
+        downloadManager.shutdown()
+        localLlmService.release()
         speechController.release()
     }
 }

@@ -28,6 +28,8 @@ android/build/
 android/app/build/
 android/local.properties
 android/signing.properties
+android/app/.cxx/
+*.gguf
 *.jks
 *.keystore
 *.apk

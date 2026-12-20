@@ -79,6 +79,9 @@ class TessSpeechController(
     private var pendingUtteranceId: String? = null
     private var pendingFallbackText: String? = null
     private var queuedUtterance: Pair<String, ByteArray?>? = null
+    private val sentenceQueue = ArrayDeque<String>()
+    private var streamOpen = false
+    private var streamCallbackFiredStart = false
     private var synthWatchdog: Runnable? = null
     private var initQueueTimeout: Runnable? = null
     private var silentEndRunnable: Runnable? = null
@@ -288,7 +291,11 @@ class TessSpeechController(
     private fun flushQueuedUtterance() {
         val pending = queuedUtterance ?: return
         queuedUtterance = null
-        speak(pending.first, pending.second)
+        if (streamOpen || sentenceQueue.isNotEmpty()) {
+            playSingleQueuedSentence(pending.first)
+        } else {
+            speak(pending.first, pending.second)
+        }
     }
 
     private fun checkMediaVolumeAndRequestFocus() {
@@ -470,6 +477,73 @@ class TessSpeechController(
 
             synthesizeThenPlayOrDirect(engine, clean)
         }
+    }
+
+    /**
+     * Begins a streamed multi-sentence reply. Interrupts any previous speech and keeps
+     * SPEAKING continuous until [endStreamSpeech] is called AND the queue drains.
+     */
+    fun beginStreamSpeech() {
+        mainHandler.post {
+            stopSpeakingNow()
+            streamOpen = true
+            streamCallbackFiredStart = false
+            checkMediaVolumeAndRequestFocus()
+        }
+    }
+
+    /**
+     * Enqueues a completed spoken sentence. Starts speaking immediately if idle;
+     * otherwise appends to the queue so the next sentence plays seamlessly on completion.
+     */
+    fun enqueueSpeechSentence(sentence: String) {
+        val clean = sentence.trim()
+        if (clean.isEmpty()) return
+        mainHandler.post {
+            if (!streamOpen) {
+                streamOpen = true
+                streamCallbackFiredStart = false
+                checkMediaVolumeAndRequestFocus()
+            }
+            if (isSpeaking || pendingUtteranceId != null || pendingWavCallback != null || queuedUtterance != null) {
+                sentenceQueue.addLast(clean)
+                return@post
+            }
+            playSingleQueuedSentence(clean)
+        }
+    }
+
+    /** Marks the end of a streamed reply so onSpeakingFinished fires once the final sentence finishes. */
+    fun endStreamSpeech() {
+        mainHandler.post {
+            streamOpen = false
+            if (!isSpeaking && pendingUtteranceId == null && pendingWavCallback == null && queuedUtterance == null && sentenceQueue.isEmpty()) {
+                streamCallbackFiredStart = false
+                abandonAudioFocus()
+                onSpeakingFinished()
+            }
+        }
+    }
+
+    private fun playSingleQueuedSentence(clean: String) {
+        if (ttsState == TtsState.INITIALIZING) {
+            queuedUtterance = clean to null
+            scheduleInitTimeout(clean)
+            return
+        }
+        val engine = tts
+        if (ttsState == TtsState.FAILED || engine == null) {
+            val fallback = nextFallbackEngine()
+            if (fallback != null) {
+                queuedUtterance = clean to null
+                safeInitTts(fallback)
+                scheduleInitTimeout(clean)
+                return
+            }
+            startSilentLipSyncFallback(clean)
+            return
+        }
+        synthesizeThenPlayOrDirect(engine, clean)
     }
 
     private fun scheduleInitTimeout(text: String) {
@@ -677,6 +751,9 @@ class TessSpeechController(
         pendingFallbackText = null
         pendingUtteranceId = null
         queuedUtterance = null
+        sentenceQueue.clear()
+        streamOpen = false
+        streamCallbackFiredStart = false
         isSpeaking = false
         usingMediaPlayer = false
         lipSync.stop()
@@ -697,6 +774,18 @@ class TessSpeechController(
         usingMediaPlayer = false
         lipSync.stop()
         releaseMediaPlayer()
+
+        val nextSentence = sentenceQueue.removeFirstOrNull()
+        if (nextSentence != null) {
+            playSingleQueuedSentence(nextSentence)
+            return
+        }
+        if (streamOpen) {
+            // Wait for remaining streamed sentences before ending SPEAKING phase.
+            streamCallbackFiredStart = true
+            return
+        }
+        streamCallbackFiredStart = false
         abandonAudioFocus()
         onSpeakingFinished()
     }

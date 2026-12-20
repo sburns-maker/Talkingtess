@@ -20,15 +20,18 @@ data class ChatMessage(
 )
 
 enum class BackendMode(val label: String) {
-    AUTO_SMART("Auto (LAN Backend + Offline)"),
-    TALKINGTESS_GATEWAY("TalkingTess Desktop / Mobile Gateway"),
-    OLLAMA_DIRECT("Local / LAN Ollama"),
-    OPENAI_COMPATIBLE("Self-Hosted OpenAI-Compatible"),
-    OFFLINE_ONLY("Standalone Offline"),
+    ON_DEVICE_LOCAL("On-Device AI (Private, Offline)"),
+    AUTO_SMART("Automatic (On-Device → LAN → Offline)"),
+    TALKINGTESS_GATEWAY("LAN Backend: TalkingTess Gateway"),
+    OLLAMA_DIRECT("LAN Backend: Ollama"),
+    OPENAI_COMPATIBLE("LAN Backend: OpenAI-Compatible"),
+    OFFLINE_ONLY("Basic Offline Fallback"),
 }
 
 data class CompanionSettings(
     val backendMode: BackendMode = BackendMode.AUTO_SMART,
+    val selectedModelId: String = "qwen3-1.7b-q4km",
+    val contextSize: Int = 2048,
     val serverUrl: String = "http://192.168.1.100:11434",
     val modelName: String = "qwen2.5:7b",
     val authHeaderName: String = "",
@@ -243,6 +246,8 @@ class SqliteTessMemoryStore(context: Context) :
         val mode = runCatching { BackendMode.valueOf(modeName ?: "") }.getOrDefault(BackendMode.AUTO_SMART)
         return CompanionSettings(
             backendMode = mode,
+            selectedModelId = prefs.getString("selected_model_id", "qwen3-1.7b-q4km") ?: "qwen3-1.7b-q4km",
+            contextSize = prefs.getInt("context_size", 2048).coerceIn(512, 4096),
             serverUrl = prefs.getString("server_url", "http://192.168.1.100:11434") ?: "http://192.168.1.100:11434",
             modelName = prefs.getString("model_name", "qwen2.5:7b") ?: "qwen2.5:7b",
             authHeaderName = prefs.getString("auth_header_name", "") ?: "",
@@ -258,6 +263,8 @@ class SqliteTessMemoryStore(context: Context) :
     fun saveSettings(s: CompanionSettings) {
         prefs.edit()
             .putString("backend_mode", s.backendMode.name)
+            .putString("selected_model_id", s.selectedModelId)
+            .putInt("context_size", s.contextSize.coerceIn(512, 4096))
             .putString("server_url", s.serverUrl.trim())
             .putString("model_name", s.modelName.trim())
             .putString("auth_header_name", s.authHeaderName.trim())

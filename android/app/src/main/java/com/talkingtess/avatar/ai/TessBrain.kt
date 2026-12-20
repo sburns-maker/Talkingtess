@@ -2,9 +2,12 @@ package com.talkingtess.avatar.ai
 
 import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
+import com.talkingtess.avatar.llm.LocalLlmEngine
+import com.talkingtess.avatar.llm.SentenceChunker
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -66,6 +69,7 @@ class TessBrain(
     autoConnectTimeoutMs: Long = 1500L,
     private val unreachableCooldownMs: Long = 45_000L,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val localLlm: LocalLlmEngine? = null,
 ) {
     companion object {
         private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -88,6 +92,8 @@ class TessBrain(
     @Volatile
     private var unreachableUntilMs: Long = 0L
 
+    private var offlineTurnCounter: Int = 0
+
     /** Clears the unreachable-host cooldown (call when settings change or user taps Test Connection). */
     fun clearReachabilityCache() {
         unreachableUrl = null
@@ -95,34 +101,148 @@ class TessBrain(
     }
 
     suspend fun generateReply(userText: String, settings: CompanionSettings): TessReply =
-        withContext(Dispatchers.IO) {
-            val clean = userText.trim()
-            require(clean.isNotEmpty()) { "Message cannot be empty" }
-            val savedNote = tryExtractNote(clean)
+        generateReplyStream(
+            userText = userText,
+            settings = settings,
+            onVisibleTextUpdate = {},
+            onSentenceReady = {},
+        )
 
-            val (replyText, source) = when (settings.backendMode) {
-                BackendMode.OFFLINE_ONLY ->
-                    composeOfflineReply(clean, savedNote) to "Offline"
-                BackendMode.TALKINGTESS_GATEWAY ->
-                    postGatewayChat(clean, settings, httpClient) to "TalkingTess Gateway"
-                BackendMode.OLLAMA_DIRECT ->
-                    postOllamaChat(clean, settings, httpClient) to "Ollama (${settings.modelName})"
-                BackendMode.OPENAI_COMPATIBLE ->
-                    postOpenAiChat(clean, settings, httpClient) to "Self-Hosted (${settings.modelName})"
-                BackendMode.AUTO_SMART ->
-                    tryRemoteAuto(clean, settings) ?: (composeOfflineReply(clean, savedNote) to "Offline")
+    /**
+     * Generates a reply with streaming visible captions and completed-sentence callbacks
+     * so TTS can start speaking while the remaining response generates on-device.
+     */
+    suspend fun generateReplyStream(
+        userText: String,
+        settings: CompanionSettings,
+        onVisibleTextUpdate: (String) -> Unit,
+        onSentenceReady: (String) -> Unit,
+    ): TessReply = withContext(Dispatchers.IO) {
+        val clean = userText.trim()
+        require(clean.isNotEmpty()) { "Message cannot be empty" }
+        val savedNote = tryExtractNote(clean)
+
+        val (replyText, source) = when (settings.backendMode) {
+            BackendMode.ON_DEVICE_LOCAL -> {
+                val engine = localLlm
+                    ?: error("On-device AI engine is unavailable on this device.")
+                if (!engine.isModelReady(settings.selectedModelId)) {
+                    error("Selected local model isn't downloaded yet. Open Settings → Model Manager to download Qwen3.")
+                }
+                val text = streamFromLocalEngine(engine, clean, savedNote, settings, onVisibleTextUpdate, onSentenceReady)
+                text to engine.getActiveModelLabel(settings.selectedModelId)
             }
-
-            memory.appendTurn(clean, replyText)
-            val emo = EmotionClassifier.inferEmotion(replyText)
-            TessReply(replyText, emo, source, emo == Emotion.LAUGHING)
+            BackendMode.OFFLINE_ONLY -> {
+                val text = composeOfflineReply(clean, savedNote)
+                onVisibleTextUpdate(text)
+                onSentenceReady(text)
+                text to "Offline"
+            }
+            BackendMode.TALKINGTESS_GATEWAY -> {
+                val text = postGatewayChat(clean, settings, httpClient)
+                onVisibleTextUpdate(text)
+                onSentenceReady(text)
+                text to "TalkingTess Gateway"
+            }
+            BackendMode.OLLAMA_DIRECT -> {
+                val text = postOllamaChat(clean, settings, httpClient)
+                onVisibleTextUpdate(text)
+                onSentenceReady(text)
+                text to "Ollama (${settings.modelName})"
+            }
+            BackendMode.OPENAI_COMPATIBLE -> {
+                val text = postOpenAiChat(clean, settings, httpClient)
+                onVisibleTextUpdate(text)
+                onSentenceReady(text)
+                text to "Self-Hosted (${settings.modelName})"
+            }
+            BackendMode.AUTO_SMART -> {
+                val engine = localLlm
+                if (engine != null && engine.isModelReady(settings.selectedModelId)) {
+                    try {
+                        val text = streamFromLocalEngine(engine, clean, savedNote, settings, onVisibleTextUpdate, onSentenceReady)
+                        text to engine.getActiveModelLabel(settings.selectedModelId)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        TessDiagnostics.record("LLM-WARN", "Auto local inference failed (${t.message}); falling back")
+                        val remote = tryRemoteAuto(clean, settings)
+                        val pair = remote ?: (composeOfflineReply(clean, savedNote) to "Offline")
+                        onVisibleTextUpdate(pair.first)
+                        onSentenceReady(pair.first)
+                        pair
+                    }
+                } else {
+                    val pair = tryRemoteAuto(clean, settings) ?: (composeOfflineReply(clean, savedNote) to "Offline")
+                    onVisibleTextUpdate(pair.first)
+                    onSentenceReady(pair.first)
+                    pair
+                }
+            }
         }
+
+        memory.appendTurn(clean, replyText)
+        val emo = EmotionClassifier.inferEmotion(replyText)
+        TessReply(replyText, emo, source, emo == Emotion.LAUGHING)
+    }
+
+    private suspend fun streamFromLocalEngine(
+        engine: LocalLlmEngine,
+        cleanUserText: String,
+        savedNote: String?,
+        settings: CompanionSettings,
+        onVisibleTextUpdate: (String) -> Unit,
+        onSentenceReady: (String) -> Unit,
+    ): String {
+        val visibleAcc = StringBuilder()
+        val chunker = SentenceChunker()
+        val historySnapshot = memory.recentHistory(24)
+        val promptUser = if (savedNote != null) {
+            "$cleanUserText\n(System note: this note was just saved to the user's local memory notes.)"
+        } else {
+            cleanUserText
+        }
+        val generated = engine.generateStream(
+            modelId = settings.selectedModelId,
+            contextSize = settings.contextSize,
+            userText = promptUser,
+            memoryContext = memory.formatMemoryContext(),
+            history = historySnapshot,
+            onVisibleToken = { token ->
+                visibleAcc.append(token)
+                onVisibleTextUpdate(visibleAcc.toString())
+                for (sentence in chunker.consume(token)) {
+                    onSentenceReady(sentence)
+                }
+            },
+        )
+        chunker.flushRemainder()?.let { lastSentence ->
+            onSentenceReady(lastSentence)
+        }
+        val finalText = generated.ifBlank { visibleAcc.toString().trim() }
+        if (finalText.isEmpty()) {
+            return if (savedNote != null) {
+                "Got it — I saved \"$savedNote\" to your local memory notes."
+            } else {
+                "I'm right here — could you say that one more time?"
+            }
+        }
+        return finalText
+    }
 
     suspend fun testConnection(settings: CompanionSettings): BackendHealth =
         withContext(Dispatchers.IO) {
             clearReachabilityCache()
             if (settings.backendMode == BackendMode.OFFLINE_ONLY) {
-                return@withContext BackendHealth(true, "Standalone offline mode active", false)
+                return@withContext BackendHealth(true, "Basic offline fallback active", false)
+            }
+            if (settings.backendMode == BackendMode.ON_DEVICE_LOCAL) {
+                val engine = localLlm
+                return@withContext if (engine != null && engine.isModelReady(settings.selectedModelId)) {
+                    BackendHealth(true, "${engine.getActiveModelLabel(settings.selectedModelId)} ready offline", false)
+                } else {
+                    BackendHealth(false, "Download a Qwen3 model in Model Manager to use on-device AI", false)
+                }
             }
             val base = cleanUrl(settings.serverUrl)
             if (base.isEmpty()) {
@@ -333,9 +453,20 @@ class TessBrain(
         return null
     }
 
+    private fun pickVariant(variants: List<String>): String {
+        val idx = (offlineTurnCounter++ and Int.MAX_VALUE) % variants.size
+        return variants[idx]
+    }
+
     private fun composeOfflineReply(userText: String, savedNote: String?): String {
         if (savedNote != null) {
-            return "Got it — I saved \"$savedNote\" to your local memory notes."
+            return pickVariant(
+                listOf(
+                    "Got it — I saved \"$savedNote\" to your local memory notes.",
+                    "Noted! I'll keep \"$savedNote\" tucked away in local memory.",
+                    "Done — \"$savedNote\" is safely saved on your device.",
+                )
+            )
         }
         val lower = userText.lowercase()
         val notes = memory.listNotes()
@@ -350,26 +481,66 @@ class TessBrain(
             }
             listOf("hello", "hi", "hey", "good morning", "good evening", "good afternoon").any {
                 lower == it || lower.startsWith("$it ") || lower.startsWith("$it,") || lower.startsWith("$it!")
-            } ->
-                "Hey! So good to see you. How is your day going?"
-            listOf("joke", "funny", "laugh", "make me smile").any { lower.contains(it) } ->
-                "Haha, alright — why did the 3D shader bring a mirror to lunch? It was still working through its reflections!"
-            listOf("how are you", "how's it going", "how are things", "what's up").any { lower.contains(it) } ->
-                "I'm doing wonderfully, right here and happy to chat. What's on your mind?"
-            listOf("thank you", "thanks").any { lower.contains(it) } ->
-                "Always! I'm glad I could help. What else is going on today?"
-            listOf("tired", "stressed", "rough day", "hard day", "sad", "overwhelmed").any { lower.contains(it) } ->
-                "I'm really sorry it's been such a heavy day. Take a slow breath — I'm right here if you want to talk it through."
-            listOf("happy", "awesome", "great", "excited", "good news").any { lower.contains(it) } ->
-                "Oh, I love hearing that! Tell me all about it."
+            } -> pickVariant(
+                listOf(
+                    "Hey! So good to see you. How is your day going?",
+                    "Hi there! Good to catch up with you — what's happening today?",
+                    "Hey! I'm right here and glad to chat. How are you feeling?",
+                )
+            )
+            listOf("joke", "funny", "laugh", "make me smile").any { lower.contains(it) } -> pickVariant(
+                listOf(
+                    "Haha, alright — why did the 3D shader bring a mirror to lunch? It was still working through its reflections!",
+                    "Okay, here's one: why do neural networks make terrible comedians? Because they keep overfitting the punchline!",
+                    "Haha, true story — I tried to tell a UDP joke earlier, and I'm still not sure if anyone got it!",
+                )
+            )
+            listOf("how are you", "how's it going", "how are things", "what's up").any { lower.contains(it) } -> pickVariant(
+                listOf(
+                    "I'm doing wonderfully, right here and happy to chat. What's on your mind?",
+                    "Feeling great and ready to hang out! What are you up to right now?",
+                    "All good on my side — just enjoying the conversation. How's your side going?",
+                )
+            )
+            listOf("thank you", "thanks").any { lower.contains(it) } -> pickVariant(
+                listOf(
+                    "Always! I'm glad I could help. What else is going on today?",
+                    "Anytime! Happy to be here for you.",
+                    "Of course — you're very welcome!",
+                )
+            )
+            listOf("tired", "stressed", "rough day", "hard day", "sad", "overwhelmed").any { lower.contains(it) } -> pickVariant(
+                listOf(
+                    "I'm really sorry it's been such a heavy day. Take a slow breath — I'm right here if you want to talk it through.",
+                    "That sounds exhausting. You don't have to carry it all at once — want to vent for a minute?",
+                    "Ugh, rough days really take it out of you. I'm listening if you want to unpack any of it.",
+                )
+            )
+            listOf("happy", "awesome", "great", "excited", "good news").any { lower.contains(it) } -> pickVariant(
+                listOf(
+                    "Oh, I love hearing that! Tell me all about it.",
+                    "That sounds awesome — what happened?",
+                    "Yes! Good news always makes my day. Spill the details!",
+                )
+            )
             lower.contains("who are you") || lower.contains("your name") ->
-                "I'm Tess, your local-first AI companion. Right now I'm running standalone on your device, and you can link me to your local Ollama or TalkingTess PC anytime in Settings."
+                "I'm Tess, your local-first AI companion. Right now I'm using basic offline mode — download a Qwen3 model in Model Manager for full private on-device conversation."
             lower.contains("can you hear") || lower.contains("voice") || lower.contains("speak") ->
                 "I'm speaking right through your device's local voice engine! If anything sounds quiet, check your media volume or tap Test Voice in Settings."
-            lower.endsWith("?") ->
-                "That's a really thoughtful question! Connect your local Ollama or TalkingTess desktop in Settings for full LLM reasoning, or we can keep chatting right here."
-            else ->
-                "I hear you — tell me a bit more about that. I'm listening right here."
+            lower.endsWith("?") -> pickVariant(
+                listOf(
+                    "That's a really thoughtful question! Download Qwen3 in Model Manager or connect your LAN backend for full reasoning.",
+                    "Good question — right now I'm in basic offline fallback, so grab a local Qwen3 model in Settings and we can dig right into it.",
+                    "Ooh, I'd love to give that a real answer! Pop into Model Manager to turn on private on-device AI anytime.",
+                )
+            )
+            else -> pickVariant(
+                listOf(
+                    "I hear you — tell me a bit more about that.",
+                    "Interesting! What made you think of that just now?",
+                    "Gotcha, I'm listening — where do you want to go with that?",
+                )
+            )
         }
     }
 
