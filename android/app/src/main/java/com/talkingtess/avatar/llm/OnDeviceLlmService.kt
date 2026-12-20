@@ -31,6 +31,7 @@ class OnDeviceLlmService(
     context: Context,
     private val downloadManager: ModelDownloadManager,
     private val resourceMonitor: DeviceResourceMonitor,
+    private val coordinator: CpuWorkloadCoordinator = CpuWorkloadCoordinator(),
 ) : LocalLlmEngine {
     companion object {
         private const val IDLE_UNLOAD_DELAY_MS = 90_000L
@@ -183,11 +184,12 @@ class OnDeviceLlmService(
             ensureBackendAndModelLoaded(spec, modelFile, safeCtx)
 
             val snap = resourceMonitor.snapshot()
-            LlamaNativeBridge.nativeSetThreads(snap.recommendedThreads)
+            val llmThreads = coordinator.recommendLlmThreads(snap)
+            LlamaNativeBridge.nativeSetThreads(llmThreads)
             _stats.update {
                 it.copy(
                     status = LocalLlmStatus.GENERATING,
-                    activeThreads = snap.recommendedThreads,
+                    activeThreads = llmThreads,
                     lastError = null,
                     cancelledLastTurn = false,
                 )
@@ -208,27 +210,32 @@ class OnDeviceLlmService(
             val thinkFilter = ThinkTagFilter()
             val visibleBuilder = StringBuilder()
 
-            val nativeStats = LlamaNativeBridge.nativeGenerateStream(
-                prompt = prompt,
-                maxTokens = maxTokens,
-                temperature = 0.7f,
-                topP = 0.85f,
-                topK = 20,
-                repeatPenalty = 1.1f,
-                callback = object : TokenCallback {
-                    override fun onToken(token: String): Boolean {
-                        if (cancelRequested.get() || !callerContext.isActive) {
-                            return false
+            coordinator.setLlmGenerating(true)
+            val nativeStats = try {
+                LlamaNativeBridge.nativeGenerateStream(
+                    prompt = prompt,
+                    maxTokens = maxTokens,
+                    temperature = 0.7f,
+                    topP = 0.85f,
+                    topK = 20,
+                    repeatPenalty = 1.1f,
+                    callback = object : TokenCallback {
+                        override fun onToken(token: String): Boolean {
+                            if (cancelRequested.get() || !callerContext.isActive) {
+                                return false
+                            }
+                            val visible = thinkFilter.consume(token)
+                            if (visible.isNotEmpty()) {
+                                visibleBuilder.append(visible)
+                                onVisibleToken(visible)
+                            }
+                            return !cancelRequested.get() && callerContext.isActive
                         }
-                        val visible = thinkFilter.consume(token)
-                        if (visible.isNotEmpty()) {
-                            visibleBuilder.append(visible)
-                            onVisibleToken(visible)
-                        }
-                        return !cancelRequested.get() && callerContext.isActive
-                    }
-                },
-            )
+                    },
+                )
+            } finally {
+                coordinator.setLlmGenerating(false)
+            }
 
             val tail = thinkFilter.flush()
             if (tail.isNotEmpty() && !nativeStats.cancelled) {

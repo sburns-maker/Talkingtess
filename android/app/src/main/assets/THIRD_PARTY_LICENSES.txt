@@ -68,3 +68,21 @@ SOFTWARE.
    https://huggingface.co/Qwen
    Apache License 2.0 (Copyright Alibaba Cloud / Qwen Team)
    Lite & Standard Q4_K_M GGUF quantizations hosted at https://huggingface.co/unsloth
+
+8. sherpa-onnx (v2.0.4, offline TTS runtime — GPL-free build)
+   https://github.com/k2-fsa/sherpa-onnx
+   Apache License 2.0 (Copyright Xiaomi Corporation / Next-gen Kaldi team)
+
+9. ONNX Runtime (statically linked inside libsherpa-onnx-jni.so)
+   https://github.com/microsoft/onnxruntime
+   MIT License (Copyright Microsoft Corporation)
+
+10. Kokoro-82M voice weights & English Text Normalization FST
+    (optional, downloaded at runtime by user — not bundled in APK)
+    https://huggingface.co/hexgrad/Kokoro-82M
+    https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
+    Apache License 2.0
+
+11. Apache Commons Compress (1.27.1, streaming .tar.bz2 extraction)
+    https://commons.apache.org/proper/commons-compress/
+    Apache License 2.0 (Copyright The Apache Software Foundation)

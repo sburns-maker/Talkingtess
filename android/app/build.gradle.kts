@@ -1,3 +1,6 @@
+import java.io.File
+import java.net.URI
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
@@ -20,8 +23,8 @@ android {
         applicationId = "com.talkingtess.avatar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20100
-        versionName = "2.1.0"
+        versionCode = 20200
+        versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -114,11 +117,49 @@ android {
 
 val filamentVersion = "1.70.0"
 
+// Verified official sherpa-onnx v2.0.4 Android AAR (static-linked ONNX Runtime, Apache-2.0 / MIT).
+// Downloaded once into android/.gradle/sherpa-onnx/ and verified via SHA-256 before compiling.
+val sherpaOnnxAarFile = file("$rootDir/.gradle/sherpa-onnx/sherpa-onnx-static-link-onnxruntime-2.0.4.aar")
+val sherpaOnnxAarUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+val sherpaOnnxAarSha256 = "0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087"
+
+fun sha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+if (!sherpaOnnxAarFile.isFile || !sha256Hex(sherpaOnnxAarFile).equals(sherpaOnnxAarSha256, ignoreCase = true)) {
+    sherpaOnnxAarFile.parentFile.mkdirs()
+    val tmp = File(sherpaOnnxAarFile.parentFile, "${sherpaOnnxAarFile.name}.tmp")
+    URI(sherpaOnnxAarUrl).toURL().openStream().use { input ->
+        tmp.outputStream().use { output -> input.copyTo(output) }
+    }
+    val actual = sha256Hex(tmp)
+    if (!actual.equals(sherpaOnnxAarSha256, ignoreCase = true)) {
+        tmp.delete()
+        throw GradleException("sherpa-onnx AAR SHA-256 mismatch: expected $sherpaOnnxAarSha256, got $actual")
+    }
+    if (sherpaOnnxAarFile.exists()) sherpaOnnxAarFile.delete()
+    tmp.renameTo(sherpaOnnxAarFile)
+}
+
 dependencies {
     // Google Filament PBR 3D Rendering + glTF 2.0 + KTX/Math utilities
     implementation("com.google.android.filament:filament-android:$filamentVersion")
     implementation("com.google.android.filament:gltfio-android:$filamentVersion")
     implementation("com.google.android.filament:filament-utils-android:$filamentVersion")
+
+    // Offline neural TTS (Kokoro 82M via sherpa-onnx v2.0.4, Apache-2.0) + streaming tar.bz2 extraction
+    implementation(files(sherpaOnnxAarFile))
+    implementation("org.apache.commons:commons-compress:1.27.1")
 
     // Jetpack Compose + Material 3 Video-Call UI
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")

@@ -322,6 +322,8 @@ fun PerformanceDiagnosticsSection(
     stats: LlmPerformanceStats,
     deviceSnapshot: DeviceResourceSnapshot,
     onUnloadModel: () -> Unit,
+    voiceStats: com.talkingtess.avatar.speech.NeuralTtsStats? = null,
+    onUnloadVoiceModel: (() -> Unit)? = null,
 ) {
     HorizontalDivider(color = SheetBorder)
     Text("On-Device Performance Diagnostics", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = SheetTextPrimary)
@@ -337,7 +339,7 @@ fun PerformanceDiagnosticsSection(
     }
 
     val lines = buildString {
-        appendLine("Model: ${stats.activeModelName} ($statusText)")
+        appendLine("LLM: ${stats.activeModelName} ($statusText)")
         appendLine("Context: ${stats.contextUsed} / ${stats.contextLimit} tokens")
         appendLine("CPU Threads: ${if (stats.activeThreads > 0) stats.activeThreads else deviceSnapshot.recommendedThreads} / ${deviceSnapshot.cpuCores} cores · Thermal: ${deviceSnapshot.thermalStatusLabel}")
         appendLine("RAM Free: ${deviceSnapshot.availableRamMb} / ${deviceSnapshot.totalRamMb} MB (Java ${deviceSnapshot.appJavaHeapMb} MB · Native ${deviceSnapshot.appNativeHeapMb} MB)")
@@ -345,7 +347,7 @@ fun PerformanceDiagnosticsSection(
             appendLine(
                 String.format(
                     Locale.US,
-                    "Last Turn: TTFT %.0f ms · %.1f tok/s · Prompt %d (cached %d) · Gen %d",
+                    "LLM Turn: TTFT %.0f ms · %.1f tok/s · Prompt %d (cached %d) · Gen %d",
                     stats.ttftMs,
                     stats.tokensPerSec,
                     stats.promptTokens,
@@ -355,13 +357,40 @@ fun PerformanceDiagnosticsSection(
             )
         }
         if (stats.loadTimeMs > 0L) {
-            appendLine("Load Time: ${stats.loadTimeMs} ms")
+            appendLine("LLM Load Time: ${stats.loadTimeMs} ms")
         }
         if (stats.backendInfo.isNotBlank()) {
-            appendLine("Backend: ${stats.backendInfo}")
+            appendLine("LLM Backend: ${stats.backendInfo}")
+        }
+        if (voiceStats != null) {
+            val vStatus = when (voiceStats.status) {
+                com.talkingtess.avatar.speech.NeuralTtsStatus.NO_MODEL -> "Not downloaded (Android TTS fallback)"
+                com.talkingtess.avatar.speech.NeuralTtsStatus.READY_TO_LOAD -> "Downloaded (loads on demand)"
+                com.talkingtess.avatar.speech.NeuralTtsStatus.LOADING -> "Loading…"
+                com.talkingtess.avatar.speech.NeuralTtsStatus.READY -> "Loaded & ready"
+                com.talkingtess.avatar.speech.NeuralTtsStatus.SYNTHESIZING -> "Synthesizing…"
+                com.talkingtess.avatar.speech.NeuralTtsStatus.UNAVAILABLE -> "Native runtime unavailable"
+                com.talkingtess.avatar.speech.NeuralTtsStatus.ERROR -> "Error"
+            }
+            appendLine("Voice: ${voiceStats.activeVoiceName} ($vStatus)")
+            if (voiceStats.lastSynthMs > 0L) {
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "Voice Last: %d ms synth · %.2fs audio · RTF %.2f · %d threads · %d Hz",
+                        voiceStats.lastSynthMs,
+                        voiceStats.lastAudioSec,
+                        voiceStats.lastRtf,
+                        voiceStats.activeThreads,
+                        voiceStats.sampleRate,
+                    )
+                )
+            }
         }
         if (!stats.lastError.isNullOrBlank()) {
-            append("Last Error: ${stats.lastError}")
+            append("LLM Error: ${stats.lastError}")
+        } else if (!voiceStats?.lastError.isNullOrBlank()) {
+            append("Voice Error: ${voiceStats?.lastError}")
         }
     }.trimEnd()
 
@@ -384,7 +413,14 @@ fun PerformanceDiagnosticsSection(
 
     if (stats.status == LocalLlmStatus.READY || stats.status == LocalLlmStatus.READY_TO_LOAD) {
         OutlinedButton(onClick = onUnloadModel, modifier = Modifier.fillMaxWidth()) {
-            Text("Unload Model to Free RAM", color = SheetTextPrimary, fontSize = 12.sp)
+            Text("Unload AI Model to Free RAM", color = SheetTextPrimary, fontSize = 12.sp)
+        }
+    }
+    if (onUnloadVoiceModel != null &&
+        (voiceStats?.status == com.talkingtess.avatar.speech.NeuralTtsStatus.READY)
+    ) {
+        OutlinedButton(onClick = onUnloadVoiceModel, modifier = Modifier.fillMaxWidth()) {
+            Text("Unload Voice Model to Free RAM", color = SheetTextPrimary, fontSize = 12.sp)
         }
     }
 }

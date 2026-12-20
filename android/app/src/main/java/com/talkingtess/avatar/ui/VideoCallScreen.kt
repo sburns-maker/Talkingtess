@@ -112,6 +112,11 @@ import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.renderer.AvatarSessionGuard
 import com.talkingtess.avatar.renderer.TessFilamentRenderer
+import com.talkingtess.avatar.speech.KokoroVoiceCatalog
+import com.talkingtess.avatar.speech.NeuralTtsStats
+import com.talkingtess.avatar.speech.VoiceDownloadState
+import com.talkingtess.avatar.speech.VoiceDownloadStatus
+import java.util.Locale
 
 private val GlassDark = Color(0xA6101720)
 private val GlassBorder = Color(0x38FFFFFF)
@@ -130,6 +135,8 @@ fun VideoCallScreen(
     val uiState by viewModel.uiState.collectAsState()
     val modelStates by viewModel.modelDownloadStates.collectAsState()
     val llmStats by viewModel.llmStats.collectAsState()
+    val voiceStates by viewModel.voiceDownloadStates.collectAsState()
+    val voiceStats by viewModel.neuralTtsStats.collectAsState()
     val context = LocalContext.current
 
     var showTextComposer by remember { mutableStateOf(false) }
@@ -137,6 +144,7 @@ fun VideoCallScreen(
     var showMemorySheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showModelManagerSheet by remember { mutableStateOf(false) }
+    var showVoiceManagerSheet by remember { mutableStateOf(false) }
     var draftMessage by remember { mutableStateOf("") }
 
     // Always open in the safe portrait mode. A native GPU abort cannot be handled
@@ -510,12 +518,16 @@ fun VideoCallScreen(
                 state = uiState,
                 modelStates = modelStates,
                 llmStats = llmStats,
+                voiceStates = voiceStates,
+                voiceStats = voiceStats,
                 deviceSnapshot = viewModel.deviceSnapshot(),
                 diagnosticMode = diagnosticMode,
                 avatarEnabled = avatarEnabled,
                 ttsStatus = viewModel.ttsStatusSummary(),
                 onOpenModelManager = { showModelManagerSheet = true },
+                onOpenVoiceManager = { showVoiceManagerSheet = true },
                 onUnloadLocalModel = { viewModel.unloadLocalModel() },
+                onUnloadVoiceModel = { viewModel.unloadVoiceModel() },
                 onSelectDiagnosticMode = { diagnosticMode = it },
                 onSaveSettings = { viewModel.updateSettings(it) },
                 onTestConnection = { viewModel.testBackendConnection() },
@@ -541,6 +553,34 @@ fun VideoCallScreen(
                 onStartOrResume = { viewModel.startOrResumeModelDownload(it) },
                 onPause = { viewModel.pauseModelDownload(it) },
                 onDelete = { viewModel.deleteLocalModel(it) },
+            )
+        }
+    }
+
+    // On-Device Kokoro 82M Natural Voice Manager Sheet
+    if (showVoiceManagerSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showVoiceManagerSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF161E29),
+            contentColor = TextPrimary,
+        ) {
+            VoiceManagerSheet(
+                engineMode = uiState.settings.voiceEngineMode,
+                selectedPackId = uiState.settings.selectedVoicePackId,
+                selectedVoiceId = uiState.settings.selectedVoiceId,
+                speechSpeed = uiState.settings.speechSpeed,
+                downloadStates = voiceStates,
+                totalStorageBytes = viewModel.voiceStorageUsedBytes(),
+                deviceSnapshot = viewModel.deviceSnapshot(),
+                onSelectEngineMode = { viewModel.selectVoiceEngineMode(it) },
+                onSelectPack = { viewModel.selectVoicePack(it) },
+                onSelectVoice = { viewModel.selectVoicePreset(it) },
+                onSpeedChange = { viewModel.setSpeechSpeed(it) },
+                onPreviewVoice = { viewModel.previewVoice(it) },
+                onStartOrResume = { viewModel.startOrResumeVoiceDownload(it) },
+                onPause = { viewModel.pauseVoiceDownload(it) },
+                onDelete = { viewModel.deleteVoicePack(it) },
             )
         }
     }
@@ -886,12 +926,16 @@ private fun SettingsSheet(
     state: CallUiState,
     modelStates: Map<String, ModelDownloadState>,
     llmStats: LlmPerformanceStats,
+    voiceStates: Map<String, VoiceDownloadState>,
+    voiceStats: NeuralTtsStats,
     deviceSnapshot: com.talkingtess.avatar.llm.DeviceResourceSnapshot,
     diagnosticMode: String,
     avatarEnabled: Boolean,
     ttsStatus: String,
     onOpenModelManager: () -> Unit,
+    onOpenVoiceManager: () -> Unit,
     onUnloadLocalModel: () -> Unit,
+    onUnloadVoiceModel: () -> Unit,
     onSelectDiagnosticMode: (String) -> Unit,
     onSaveSettings: (CompanionSettings) -> Unit,
     onTestConnection: () -> Unit,
@@ -910,6 +954,19 @@ private fun SettingsSheet(
         ModelDownloadStatus.VERIFYING -> "Verifying checksum…"
         ModelDownloadStatus.FAILED -> "Download failed — tap to retry"
         else -> "Not downloaded yet"
+    }
+
+    val selectedVoice = KokoroVoiceCatalog.findVoiceById(draft.selectedVoiceId)
+    val selectedVoicePack = KokoroVoiceCatalog.findPackById(draft.selectedVoicePackId)
+    val selectedVoiceState = voiceStates[selectedVoicePack.id]
+    val selectedVoiceBadge = when (selectedVoiceState?.status) {
+        VoiceDownloadStatus.READY -> "Ready · ${String.format(Locale.US, "%.2fx", draft.speechSpeed)}"
+        VoiceDownloadStatus.DOWNLOADING -> "Downloading ${(selectedVoiceState.progress * 100f).toInt()}%"
+        VoiceDownloadStatus.PAUSED -> "Paused (${(selectedVoiceState.progress * 100f).toInt()}%)"
+        VoiceDownloadStatus.VERIFYING -> "Verifying checksum…"
+        VoiceDownloadStatus.EXTRACTING -> "Extracting…"
+        VoiceDownloadStatus.FAILED -> "Download failed — tap to retry"
+        else -> "Android TTS fallback active"
     }
 
     Column(
@@ -951,6 +1008,34 @@ private fun SettingsSheet(
                     colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF0E1D21)),
                 ) {
                     Text("Manage", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // Prominent Natural Voice Manager (Kokoro 82M) Entry
+        Surface(
+            color = Color(0xFF1F2A38),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, AccentTeal.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Natural Voice (Kokoro 82M)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text("${selectedVoice.displayName} (${selectedVoice.accent.label}) · $selectedVoiceBadge", fontSize = 11.sp, color = AccentTeal)
+                }
+                Button(
+                    onClick = onOpenVoiceManager,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF0E1D21)),
+                ) {
+                    Text("Voices", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1024,6 +1109,8 @@ private fun SettingsSheet(
             stats = llmStats,
             deviceSnapshot = deviceSnapshot,
             onUnloadModel = onUnloadLocalModel,
+            voiceStats = voiceStats,
+            onUnloadVoiceModel = onUnloadVoiceModel,
         )
 
         HorizontalDivider(color = GlassBorder)

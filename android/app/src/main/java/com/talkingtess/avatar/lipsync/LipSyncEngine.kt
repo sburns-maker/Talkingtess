@@ -150,6 +150,72 @@ object AudioFormantAnalyzer {
         }
         return peak >= 0.08f
     }
+
+    /**
+     * Analyzes normalized float32 mono PCM directly in memory (used by Kokoro 82M 24 kHz output).
+     * Avoids WAV encode/decode overhead while preserving exact 20 ms lip-sync timing.
+     */
+    fun analyzeFloatPcm(samples: FloatArray, sampleRate: Int): List<AudioEnvelopeFrame> {
+        if (samples.isEmpty()) return emptyList()
+        val safeRate = sampleRate.coerceIn(8000, 96000)
+        val samplesPerWin = ((safeRate * FRAME_MS) / 1000).coerceAtLeast(64)
+        val numWins = samples.size / samplesPerWin
+        if (numWins <= 0) return emptyList()
+
+        val rawRms = FloatArray(numWins)
+        val rawLow = FloatArray(numWins)
+        val rawZcr = FloatArray(numWins)
+        var peakRms = 0.001f
+
+        for (w in 0 until numWins) {
+            val base = w * samplesPerWin
+            var sumSq = 0.0
+            var lowState = 0.0
+            var lowSq = 0.0
+            var zc = 0
+            var prev = 0.0
+            for (k in 0 until samplesPerWin) {
+                val raw = samples[base + k]
+                val s = if (raw.isFinite()) raw.toDouble() else 0.0
+                sumSq += s * s
+                lowState += 0.22 * (s - lowState)
+                lowSq += lowState * lowState
+                if (k > 0 && ((s >= 0 && prev < 0) || (s < 0 && prev >= 0))) zc++
+                prev = s
+            }
+            val rms = sqrt(sumSq / samplesPerWin).toFloat()
+            val low = sqrt(lowSq / samplesPerWin).toFloat()
+            val zcr = (zc.toFloat() / samplesPerWin) * 4.5f
+            rawRms[w] = rms
+            rawLow[w] = low
+            rawZcr[w] = zcr.coerceIn(0f, 1f)
+            if (rms > peakRms) peakRms = rms
+        }
+
+        val out = ArrayList<AudioEnvelopeFrame>(numWins)
+        val norm = max(0.05f, peakRms * 0.85f)
+        for (w in 0 until numWins) {
+            val r = (rawRms[w] / norm).coerceIn(0f, 1f)
+            val l = (rawLow[w] / norm).coerceIn(0f, 1f)
+            val gatedR = if (r < 0.06f) 0f else ((r - 0.06f) / 0.94f).coerceIn(0f, 1f)
+            val gatedL = if (gatedR == 0f) 0f else l
+            out.add(AudioEnvelopeFrame(gatedR, gatedL, if (gatedR == 0f) 0f else rawZcr[w]))
+        }
+        return out
+    }
+
+    fun hasAudibleFloatPcm(samples: FloatArray, sampleRate: Int): Boolean {
+        if (samples.size < (sampleRate / 25).coerceAtLeast(128)) return false
+        var sumSq = 0.0
+        var count = 0
+        for (s in samples) {
+            if (!s.isFinite()) continue
+            sumSq += s * s
+            count++
+        }
+        if (count == 0) return false
+        return sqrt(sumSq / count) >= 0.008
+    }
 }
 
 /**
@@ -167,6 +233,34 @@ class LipSyncEngine {
     // Reusable output array to avoid per-frame allocations
     private val currentWeights = FloatArray(BlendshapeIndex.COUNT)
     private val smoothedWeights = FloatArray(BlendshapeIndex.COUNT)
+
+    /**
+     * Prepare a synchronized lip-sync schedule directly from pre-analyzed neural audio frames.
+     */
+    fun prepareUtteranceFromAudio(text: String, frames: List<AudioEnvelopeFrame>, durationSec: Float) {
+        audioFrames = frames
+        val frameDur = if (frames.isNotEmpty()) {
+            frames.size * (AudioFormantAnalyzer.FRAME_MS / 1000f)
+        } else 0f
+        val rawVisemes = textToVisemeSequence(text)
+        val estDur = max(0.35f, rawVisemes.sumOf { it.second.toDouble() }.toFloat())
+        totalDurationSec = when {
+            durationSec > 0.1f -> durationSec
+            frameDur > 0.1f -> frameDur
+            else -> estDur
+        }
+        val scale = totalDurationSec / estDur
+        val built = ArrayList<TimedViseme>(rawVisemes.size)
+        var cursor = 0f
+        for ((v, d, stress) in rawVisemes) {
+            val dur = d * scale
+            built.add(TimedViseme(cursor, cursor + dur, v, stress))
+            cursor += dur
+        }
+        timeline = built
+        active = true
+        liveAmplitude = 0.85f
+    }
 
     /**
      * Prepare a synchronized lip-sync schedule for an utterance.

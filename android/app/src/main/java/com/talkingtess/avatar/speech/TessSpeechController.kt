@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
@@ -18,9 +20,20 @@ import android.util.Log
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.lipsync.AudioFormantAnalyzer
 import com.talkingtess.avatar.lipsync.LipSyncEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class TtsState {
     INITIALIZING,
@@ -28,13 +41,25 @@ enum class TtsState {
     FAILED,
 }
 
+data class VoicePlaybackConfig(
+    val engineMode: VoiceEngineMode = VoiceEngineMode.AUTO_NEURAL,
+    val packId: String = KokoroVoiceCatalog.COMPACT_INT8.id,
+    val voiceId: String = KokoroVoiceCatalog.DEFAULT_VOICE.id,
+    val speed: Float = KokoroVoiceCatalog.DEFAULT_SPEED,
+)
+
+private sealed class NeuralQueueItem {
+    data class Audio(val speech: SynthesizedSpeech, val genId: Long) : NeuralQueueItem()
+    data class FallbackText(val text: String, val genId: Long) : NeuralQueueItem()
+    data class End(val genId: Long) : NeuralQueueItem()
+}
+
 /**
  * Bidirectional native Android voice controller (100% independent of the 3D renderer):
- *  - Multi-engine Android TTS discovery with automatic Google Speech Services fallback
- *    (avoids Samsung silent-TTS issues caused by missing language packs or uninstalled voices)
- *  - AudioFocus + STREAM_MUSIC volume checks with actionable diagnostics/warning banner
- *  - Hybrid WAV synthesis (1500 ms watchdog + audible PCM check) with automatic fallback
- *    to direct `TextToSpeech.speak()` on `STREAM_MUSIC`
+ *  - Primary: offline Kokoro 82M neural TTS via sherpa-onnx with producer-consumer AudioTrack
+ *    streaming so sentence N+1 synthesizes while sentence N plays with sample-accurate lip sync
+ *  - Fallback: multi-engine Android TTS with Google Speech Services discovery, WAV watchdog,
+ *    AudioFocus/STREAM_MUSIC volume check, and silent visual lip-sync fallback
  *  - Hardened `SpeechRecognizer` microphone input with live RMS streaming
  */
 class TessSpeechController(
@@ -47,6 +72,8 @@ class TessSpeechController(
     private val onSpeakingStarted: () -> Unit,
     private val onSpeakingFinished: () -> Unit,
     private val onAudioWarning: (String) -> Unit = {},
+    private val neuralTts: NeuralTtsEngine? = null,
+    private val voiceConfigProvider: () -> VoicePlaybackConfig = { VoicePlaybackConfig() },
 ) {
     companion object {
         private const val TAG = "TessSpeechController"
@@ -86,11 +113,49 @@ class TessSpeechController(
     private var initQueueTimeout: Runnable? = null
     private var silentEndRunnable: Runnable? = null
 
+    // Producer-consumer neural TTS (Kokoro 82M) state
+    private val neuralScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val speechGenId = AtomicLong(0L)
+    private val neuralPlaybackActive = AtomicBoolean(false)
+    private val neuralSynthQueue = LinkedBlockingQueue<Triple<String, Long, VoicePlaybackConfig>>()
+    private val neuralPlayQueue = LinkedBlockingQueue<NeuralQueueItem>()
+    private val neuralEndSentinelText = "__TESS_STREAM_END__"
+    private var neuralProducerJob: Job? = null
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
+    @Volatile
+    private var activeNeuralSampleRate: Int = 24_000
+    @Volatile
+    private var activeNeuralStartMs: Long = 0L
+    @Volatile
+    private var activeNeuralFramesWritten: Long = 0L
+    @Volatile
+    private var activeNeuralUsingTrack: Boolean = false
+    @Volatile
+    private var playbackThread: Thread? = null
+    @Volatile
+    private var released = false
+
     init {
         safeInitTts(null)
     }
 
-    fun getTtsStatusSummary(): String = when (ttsState) {
+    fun getTtsStatusSummary(): String {
+        val cfg = voiceConfigProvider()
+        val neuralReady = neuralTts?.isPackReady(cfg.packId) == true
+        return when {
+            cfg.engineMode == VoiceEngineMode.ANDROID_TTS ->
+                "Android TTS · ${androidTtsSummary()}"
+            neuralReady -> {
+                val voice = KokoroVoiceCatalog.findVoiceById(cfg.voiceId)
+                "Kokoro 82M · ${voice.displayName} (${String.format(Locale.US, "%.2fx", cfg.speed)})"
+            }
+            else ->
+                "Android TTS fallback · ${androidTtsSummary()}"
+        }
+    }
+
+    private fun androidTtsSummary(): String = when (ttsState) {
         TtsState.INITIALIZING -> "Initializing (${activeEnginePackage ?: "default"})…"
         TtsState.READY -> "Ready (${activeEnginePackage ?: "default"})"
         TtsState.FAILED -> "Unavailable (silent visual lip-sync fallback)"
@@ -455,28 +520,77 @@ class TessSpeechController(
                 return@post
             }
 
-            if (ttsState == TtsState.INITIALIZING) {
-                TessDiagnostics.record("TTS", "Queuing utterance until TTS ready (len=${clean.length})")
-                queuedUtterance = clean to null
-                scheduleInitTimeout(clean)
+            val cfg = voiceConfigProvider()
+            if (shouldUseNeural(cfg)) {
+                val genId = speechGenId.incrementAndGet()
+                neuralPlaybackActive.set(true)
+                streamOpen = false
+                streamCallbackFiredStart = false
+                ensureNeuralWorkersRunning()
+                neuralSynthQueue.offer(Triple(clean, genId, cfg))
+                neuralSynthQueue.offer(Triple(neuralEndSentinelText, genId, cfg))
                 return@post
             }
 
-            val engine = tts
-            if (ttsState == TtsState.FAILED || engine == null) {
-                val fallback = nextFallbackEngine()
-                if (fallback != null) {
-                    queuedUtterance = clean to null
-                    safeInitTts(fallback)
-                    scheduleInitTimeout(clean)
-                    return@post
-                }
-                startSilentLipSyncFallback(clean)
-                return@post
-            }
-
-            synthesizeThenPlayOrDirect(engine, clean)
+            speakViaAndroidTts(clean)
         }
+    }
+
+    /** Previews a specific Kokoro voice pack, preset, and speed from Settings / Voice Manager. */
+    fun previewVoice(
+        packId: String,
+        voiceId: String,
+        speed: Float,
+        phrase: String = KokoroVoiceCatalog.PREVIEW_PHRASE,
+    ) {
+        mainHandler.post {
+            stopSpeakingNow()
+            checkMediaVolumeAndRequestFocus()
+            val cfg = VoicePlaybackConfig(
+                engineMode = VoiceEngineMode.KOKORO_NEURAL,
+                packId = packId,
+                voiceId = voiceId,
+                speed = KokoroVoiceCatalog.clampSpeed(speed),
+            )
+            if (neuralTts?.isPackReady(packId) == true) {
+                val genId = speechGenId.incrementAndGet()
+                neuralPlaybackActive.set(true)
+                ensureNeuralWorkersRunning()
+                neuralSynthQueue.offer(Triple(phrase, genId, cfg))
+                neuralSynthQueue.offer(Triple(neuralEndSentinelText, genId, cfg))
+            } else {
+                speakViaAndroidTts(phrase)
+            }
+        }
+    }
+
+    private fun shouldUseNeural(cfg: VoicePlaybackConfig): Boolean {
+        val engine = neuralTts ?: return false
+        return cfg.engineMode != VoiceEngineMode.ANDROID_TTS && engine.isPackReady(cfg.packId)
+    }
+
+    private fun speakViaAndroidTts(clean: String) {
+        if (ttsState == TtsState.INITIALIZING) {
+            TessDiagnostics.record("TTS", "Queuing utterance until TTS ready (len=${clean.length})")
+            queuedUtterance = clean to null
+            scheduleInitTimeout(clean)
+            return
+        }
+
+        val engine = tts
+        if (ttsState == TtsState.FAILED || engine == null) {
+            val fallback = nextFallbackEngine()
+            if (fallback != null) {
+                queuedUtterance = clean to null
+                safeInitTts(fallback)
+                scheduleInitTimeout(clean)
+                return
+            }
+            startSilentLipSyncFallback(clean)
+            return
+        }
+
+        synthesizeThenPlayOrDirect(engine, clean)
     }
 
     /**
@@ -489,12 +603,19 @@ class TessSpeechController(
             streamOpen = true
             streamCallbackFiredStart = false
             checkMediaVolumeAndRequestFocus()
+            val cfg = voiceConfigProvider()
+            if (shouldUseNeural(cfg)) {
+                neuralPlaybackActive.set(true)
+                ensureNeuralWorkersRunning()
+            } else {
+                neuralPlaybackActive.set(false)
+            }
         }
     }
 
     /**
-     * Enqueues a completed spoken sentence. Starts speaking immediately if idle;
-     * otherwise appends to the queue so the next sentence plays seamlessly on completion.
+     * Enqueues a completed spoken sentence. Starts speaking/synthesizing immediately if idle;
+     * otherwise appends to the queue so sentence N+1 synthesizes while sentence N plays.
      */
     fun enqueueSpeechSentence(sentence: String) {
         val clean = sentence.trim()
@@ -504,6 +625,16 @@ class TessSpeechController(
                 streamOpen = true
                 streamCallbackFiredStart = false
                 checkMediaVolumeAndRequestFocus()
+                val cfg = voiceConfigProvider()
+                neuralPlaybackActive.set(shouldUseNeural(cfg))
+                if (neuralPlaybackActive.get()) {
+                    ensureNeuralWorkersRunning()
+                }
+            }
+            if (neuralPlaybackActive.get()) {
+                val genId = speechGenId.get()
+                neuralSynthQueue.offer(Triple(clean, genId, voiceConfigProvider()))
+                return@post
             }
             if (isSpeaking || pendingUtteranceId != null || pendingWavCallback != null || queuedUtterance != null) {
                 sentenceQueue.addLast(clean)
@@ -517,12 +648,224 @@ class TessSpeechController(
     fun endStreamSpeech() {
         mainHandler.post {
             streamOpen = false
+            if (neuralPlaybackActive.get()) {
+                val genId = speechGenId.get()
+                neuralSynthQueue.offer(Triple(neuralEndSentinelText, genId, voiceConfigProvider()))
+                return@post
+            }
             if (!isSpeaking && pendingUtteranceId == null && pendingWavCallback == null && queuedUtterance == null && sentenceQueue.isEmpty()) {
                 streamCallbackFiredStart = false
                 abandonAudioFocus()
                 onSpeakingFinished()
             }
         }
+    }
+
+    private fun ensureNeuralWorkersRunning() {
+        if (released) return
+        if (neuralProducerJob?.isActive != true) {
+            neuralProducerJob = neuralScope.launch {
+                while (!released) {
+                    val item = try {
+                        neuralSynthQueue.poll(500, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        break
+                    } ?: continue
+
+                    val (text, genId, cfg) = item
+                    if (genId != speechGenId.get()) continue
+                    if (text == neuralEndSentinelText) {
+                        neuralPlayQueue.offer(NeuralQueueItem.End(genId))
+                        continue
+                    }
+
+                    val engine = neuralTts
+                    if (engine == null || !engine.isPackReady(cfg.packId)) {
+                        neuralPlayQueue.offer(NeuralQueueItem.FallbackText(text, genId))
+                        continue
+                    }
+
+                    val synthesized = try {
+                        engine.synthesizeSentence(cfg.packId, cfg.voiceId, cfg.speed, text)
+                    } catch (_: CancellationException) {
+                        null
+                    } catch (t: Throwable) {
+                        TessDiagnostics.record("KOKORO-WARN", "Falling back to Android TTS: ${t.message}")
+                        null
+                    }
+                    if (genId != speechGenId.get()) continue
+                    if (synthesized != null) {
+                        neuralPlayQueue.offer(NeuralQueueItem.Audio(synthesized, genId))
+                    } else {
+                        neuralPlayQueue.offer(NeuralQueueItem.FallbackText(text, genId))
+                    }
+                }
+            }
+        }
+
+        if (playbackThread?.isAlive != true) {
+            playbackThread = Thread({ runNeuralPlaybackLoop() }, "tess-audio-play").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY + 1
+                start()
+            }
+        }
+    }
+
+    private fun runNeuralPlaybackLoop() {
+        while (!released) {
+            val item = try {
+                neuralPlayQueue.poll(500, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                break
+            } ?: continue
+
+            when (item) {
+                is NeuralQueueItem.End -> {
+                    if (item.genId == speechGenId.get()) {
+                        mainHandler.post {
+                            if (item.genId != speechGenId.get()) return@post
+                            neuralPlaybackActive.set(false)
+                            activeNeuralUsingTrack = false
+                            isSpeaking = false
+                            lipSync.stop()
+                            abandonAudioFocus()
+                            if (!streamOpen) {
+                                streamCallbackFiredStart = false
+                                onSpeakingFinished()
+                            }
+                        }
+                    }
+                }
+                is NeuralQueueItem.FallbackText -> {
+                    if (item.genId == speechGenId.get()) {
+                        val done = java.util.concurrent.CountDownLatch(1)
+                        mainHandler.post {
+                            if (item.genId != speechGenId.get()) {
+                                done.countDown()
+                                return@post
+                            }
+                            TessDiagnostics.record("TTS", "Fallback Android TTS for neural utterance len=${item.text.length}")
+                            speakViaAndroidTts(item.text)
+                            done.countDown()
+                        }
+                        done.await(2, TimeUnit.SECONDS)
+                    }
+                }
+                is NeuralQueueItem.Audio -> {
+                    if (item.genId != speechGenId.get()) continue
+                    playNeuralSpeechBlocking(item.speech, item.genId)
+                }
+            }
+        }
+        releaseActiveAudioTrack()
+    }
+
+    private fun playNeuralSpeechBlocking(speech: SynthesizedSpeech, genId: Long) {
+        val sr = speech.sampleRate.coerceIn(8000, 48000)
+        val minBuf = AudioTrack.getMinBufferSize(
+            sr,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        ).coerceAtLeast(sr / 10 * 2)
+
+        val track = try {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf, sr / 4 * 2))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        } catch (t: Throwable) {
+            TessDiagnostics.record("AUDIO-ERR", "AudioTrack init failed: ${t.message}")
+            mainHandler.post {
+                if (genId == speechGenId.get()) speakViaAndroidTts(speech.text)
+            }
+            return
+        }
+
+        if (genId != speechGenId.get()) {
+            runCatching { track.release() }
+            return
+        }
+
+        activeAudioTrack = track
+        activeNeuralSampleRate = sr
+        activeNeuralFramesWritten = 0L
+        activeNeuralStartMs = System.currentTimeMillis()
+        activeNeuralUsingTrack = true
+
+        mainHandler.post {
+            if (genId != speechGenId.get()) return@post
+            lipSync.prepareUtteranceFromAudio(speech.text, speech.envelopeFrames, speech.durationSec)
+            isSpeaking = true
+            speakingStartMs = System.currentTimeMillis()
+            if (!streamCallbackFiredStart) {
+                streamCallbackFiredStart = true
+                onSpeakingStarted()
+            }
+        }
+
+        try {
+            track.play()
+            val pcm = speech.pcm16
+            val chunkSamples = (sr / 40).coerceAtLeast(256) // 25 ms write chunks for fast interrupt response
+            var offset = 0
+            while (offset < pcm.size && genId == speechGenId.get() && !released) {
+                val toWrite = minOf(chunkSamples, pcm.size - offset)
+                val written = track.write(pcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) break
+                offset += written
+                activeNeuralFramesWritten += written
+            }
+            // Wait briefly for buffered tail to play out unless interrupted
+            val totalFrames = offset.toLong()
+            while (genId == speechGenId.get() && !released) {
+                val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(totalFrames)
+                if (head >= totalFrames - 128L) break
+                val elapsed = System.currentTimeMillis() - activeNeuralStartMs
+                if (elapsed > (speech.durationSec * 1000f).toLong() + 600L) break
+                Thread.sleep(15)
+            }
+        } catch (_: InterruptedException) {
+            // Immediate interrupt
+        } catch (t: Throwable) {
+            TessDiagnostics.record("AUDIO-WARN", "AudioTrack playback warning: ${t.message}")
+        } finally {
+            if (activeAudioTrack === track) {
+                activeAudioTrack = null
+                activeNeuralUsingTrack = false
+            }
+            runCatching {
+                track.pause()
+                track.flush()
+                track.stop()
+            }
+            runCatching { track.release() }
+        }
+    }
+
+    private fun releaseActiveAudioTrack() {
+        val track = activeAudioTrack ?: return
+        activeAudioTrack = null
+        activeNeuralUsingTrack = false
+        runCatching {
+            track.pause()
+            track.flush()
+            track.stop()
+        }
+        runCatching { track.release() }
     }
 
     private fun playSingleQueuedSentence(clean: String) {
@@ -728,6 +1071,17 @@ class TessSpeechController(
     /** Exact current audio playback position in seconds (read on the Choreographer loop). */
     fun currentPlaybackTimeSec(): Float {
         if (!isSpeaking) return 0f
+        if (activeNeuralUsingTrack) {
+            val track = activeAudioTrack
+            val sr = activeNeuralSampleRate
+            if (track != null && sr > 0) {
+                val headFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(-1L)
+                if (headFrames >= 0L) {
+                    return (headFrames.toFloat() / sr.toFloat()).coerceAtLeast(0f)
+                }
+            }
+            return ((System.currentTimeMillis() - activeNeuralStartMs) / 1000f).coerceAtLeast(0f)
+        }
         if (usingMediaPlayer) {
             val mp = mediaPlayer
             if (mp != null) {
@@ -738,11 +1092,21 @@ class TessSpeechController(
     }
 
     fun stopSpeaking() {
+        // Bump generation immediately on calling thread so playback & producer abort without waiting for mainHandler.
+        speechGenId.incrementAndGet()
+        neuralTts?.cancelSynthesis()
         if (Looper.myLooper() == Looper.getMainLooper()) stopSpeakingNow()
         else mainHandler.post { stopSpeakingNow() }
     }
 
     private fun stopSpeakingNow() {
+        speechGenId.incrementAndGet()
+        neuralTts?.cancelSynthesis()
+        neuralSynthQueue.clear()
+        neuralPlayQueue.clear()
+        neuralPlaybackActive.set(false)
+        releaseActiveAudioTrack()
+
         cancelSynthWatchdog()
         cancelInitTimeout()
         silentEndRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -814,8 +1178,13 @@ class TessSpeechController(
     }
 
     fun release() {
+        released = true
         stopListening()
         stopSpeaking()
+        neuralProducerJob?.cancel()
+        neuralScope.cancel()
+        runCatching { playbackThread?.interrupt() }
+        releaseActiveAudioTrack()
         runCatching { tts?.shutdown() }
         tts = null
     }

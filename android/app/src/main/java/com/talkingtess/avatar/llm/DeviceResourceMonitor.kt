@@ -125,3 +125,75 @@ class DeviceResourceMonitor(context: Context) {
         }
     }
 }
+
+/**
+ * Coordinates CPU thread budgets between on-device llama.cpp generation and Kokoro 82M ONNX TTS
+ * so simultaneous inference + neural speech stays responsive alongside Filament 3D rendering.
+ */
+class CpuWorkloadCoordinator {
+    private val llmGenerating = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val ttsSynthesizing = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun setLlmGenerating(active: Boolean) {
+        llmGenerating.set(active)
+    }
+
+    fun setTtsSynthesizing(active: Boolean) {
+        ttsSynthesizing.set(active)
+    }
+
+    fun isLlmGenerating(): Boolean = llmGenerating.get()
+    fun isTtsSynthesizing(): Boolean = ttsSynthesizing.get()
+
+    fun recommendLlmThreads(snapshot: DeviceResourceSnapshot): Int =
+        recommendLlmThreads(
+            cpuCores = snapshot.cpuCores,
+            thermalLevel = snapshot.thermalLevel,
+            lowMemory = snapshot.lowMemory,
+            ttsActive = ttsSynthesizing.get(),
+        )
+
+    fun recommendTtsThreads(snapshot: DeviceResourceSnapshot): Int =
+        recommendTtsThreads(
+            cpuCores = snapshot.cpuCores,
+            thermalLevel = snapshot.thermalLevel,
+            lowMemory = snapshot.lowMemory,
+            llmActive = llmGenerating.get(),
+        )
+
+    companion object {
+        fun recommendLlmThreads(
+            cpuCores: Int,
+            thermalLevel: Int,
+            lowMemory: Boolean,
+            ttsActive: Boolean,
+        ): Int {
+            val base = DeviceResourceMonitor.recommendThreads(cpuCores, thermalLevel, lowMemory)
+            if (!ttsActive) return base
+            return when {
+                thermalLevel >= 4 -> 1
+                cpuCores >= 8 -> minOf(base, 3)
+                else -> minOf(base, 2)
+            }.coerceIn(1, 3)
+        }
+
+        fun recommendTtsThreads(
+            cpuCores: Int,
+            thermalLevel: Int,
+            lowMemory: Boolean,
+            llmActive: Boolean,
+        ): Int {
+            val maxSolo = when {
+                thermalLevel >= 3 -> 1
+                thermalLevel >= 2 || lowMemory -> 2
+                cpuCores >= 8 -> 3
+                else -> 2
+            }
+            if (!llmActive) return maxSolo.coerceIn(1, 3)
+            return when {
+                thermalLevel >= 3 || cpuCores <= 4 -> 1
+                else -> minOf(maxSolo, 2)
+            }.coerceIn(1, 2)
+        }
+    }
+}

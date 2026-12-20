@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.talkingtess.avatar.speech.KokoroVoiceCatalog
+import com.talkingtess.avatar.speech.VoiceEngineMode
 import org.json.JSONArray
 
 data class MemoryNote(
@@ -32,6 +34,10 @@ data class CompanionSettings(
     val backendMode: BackendMode = BackendMode.AUTO_SMART,
     val selectedModelId: String = "qwen3-1.7b-q4km",
     val contextSize: Int = 2048,
+    val voiceEngineMode: VoiceEngineMode = VoiceEngineMode.AUTO_NEURAL,
+    val selectedVoicePackId: String = KokoroVoiceCatalog.COMPACT_INT8.id,
+    val selectedVoiceId: String = KokoroVoiceCatalog.DEFAULT_VOICE.id,
+    val speechSpeed: Float = KokoroVoiceCatalog.DEFAULT_SPEED,
     val serverUrl: String = "http://192.168.1.100:11434",
     val modelName: String = "qwen2.5:7b",
     val authHeaderName: String = "",
@@ -244,10 +250,18 @@ class SqliteTessMemoryStore(context: Context) :
     fun loadSettings(): CompanionSettings {
         val modeName = prefs.getString("backend_mode", BackendMode.AUTO_SMART.name)
         val mode = runCatching { BackendMode.valueOf(modeName ?: "") }.getOrDefault(BackendMode.AUTO_SMART)
+        val voiceModeName = prefs.getString("voice_engine_mode", VoiceEngineMode.AUTO_NEURAL.name)
+        val voiceMode = runCatching { VoiceEngineMode.valueOf(voiceModeName ?: "") }.getOrDefault(VoiceEngineMode.AUTO_NEURAL)
         return CompanionSettings(
             backendMode = mode,
             selectedModelId = prefs.getString("selected_model_id", "qwen3-1.7b-q4km") ?: "qwen3-1.7b-q4km",
             contextSize = prefs.getInt("context_size", 2048).coerceIn(512, 4096),
+            voiceEngineMode = voiceMode,
+            selectedVoicePackId = prefs.getString("selected_voice_pack_id", KokoroVoiceCatalog.COMPACT_INT8.id)
+                ?: KokoroVoiceCatalog.COMPACT_INT8.id,
+            selectedVoiceId = prefs.getString("selected_voice_id", KokoroVoiceCatalog.DEFAULT_VOICE.id)
+                ?: KokoroVoiceCatalog.DEFAULT_VOICE.id,
+            speechSpeed = KokoroVoiceCatalog.clampSpeed(prefs.getFloat("speech_speed", KokoroVoiceCatalog.DEFAULT_SPEED)),
             serverUrl = prefs.getString("server_url", "http://192.168.1.100:11434") ?: "http://192.168.1.100:11434",
             modelName = prefs.getString("model_name", "qwen2.5:7b") ?: "qwen2.5:7b",
             authHeaderName = prefs.getString("auth_header_name", "") ?: "",
@@ -265,6 +279,10 @@ class SqliteTessMemoryStore(context: Context) :
             .putString("backend_mode", s.backendMode.name)
             .putString("selected_model_id", s.selectedModelId)
             .putInt("context_size", s.contextSize.coerceIn(512, 4096))
+            .putString("voice_engine_mode", s.voiceEngineMode.name)
+            .putString("selected_voice_pack_id", s.selectedVoicePackId)
+            .putString("selected_voice_id", s.selectedVoiceId)
+            .putFloat("speech_speed", KokoroVoiceCatalog.clampSpeed(s.speechSpeed))
             .putString("server_url", s.serverUrl.trim())
             .putString("model_name", s.modelName.trim())
             .putString("auth_header_name", s.authHeaderName.trim())

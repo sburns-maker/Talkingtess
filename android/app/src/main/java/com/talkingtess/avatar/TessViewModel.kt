@@ -12,6 +12,7 @@ import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.animation.FacialAnimationController
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.lipsync.LipSyncEngine
+import com.talkingtess.avatar.llm.CpuWorkloadCoordinator
 import com.talkingtess.avatar.llm.DeviceResourceMonitor
 import com.talkingtess.avatar.llm.DeviceResourceSnapshot
 import com.talkingtess.avatar.llm.LlmPerformanceStats
@@ -24,7 +25,14 @@ import com.talkingtess.avatar.memory.ChatMessage
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryNote
 import com.talkingtess.avatar.memory.SqliteTessMemoryStore
+import com.talkingtess.avatar.speech.KokoroTtsService
+import com.talkingtess.avatar.speech.KokoroVoiceCatalog
+import com.talkingtess.avatar.speech.NeuralTtsStats
 import com.talkingtess.avatar.speech.TessSpeechController
+import com.talkingtess.avatar.speech.VoiceDownloadState
+import com.talkingtess.avatar.speech.VoiceEngineMode
+import com.talkingtess.avatar.speech.VoiceModelDownloadManager
+import com.talkingtess.avatar.speech.VoicePlaybackConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,15 +64,24 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     val lipSync = LipSyncEngine()
     val animationController = FacialAnimationController(lipSync)
     val resourceMonitor = DeviceResourceMonitor(application)
+    val cpuCoordinator = CpuWorkloadCoordinator()
+
+    // On-device LLM (Qwen3 via llama.cpp)
     val downloadManager = ModelDownloadManager(application)
-    val localLlmService = OnDeviceLlmService(application, downloadManager, resourceMonitor)
+    val localLlmService = OnDeviceLlmService(application, downloadManager, resourceMonitor, cpuCoordinator)
     private val brain = TessBrain(memoryStore, localLlm = localLlmService)
+
+    // On-device neural TTS (Kokoro 82M via sherpa-onnx)
+    val voiceDownloadManager = VoiceModelDownloadManager(application)
+    val kokoroTtsService = KokoroTtsService(application, voiceDownloadManager, resourceMonitor, cpuCoordinator)
 
     private val _uiState = MutableStateFlow(CallUiState())
     val uiState: StateFlow<CallUiState> = _uiState.asStateFlow()
 
     val modelDownloadStates: StateFlow<Map<String, ModelDownloadState>> = downloadManager.states
     val llmStats: StateFlow<LlmPerformanceStats> = localLlmService.stats
+    val voiceDownloadStates: StateFlow<Map<String, VoiceDownloadState>> = voiceDownloadManager.states
+    val neuralTtsStats: StateFlow<NeuralTtsStats> = kokoroTtsService.stats
 
     @Volatile
     private var liveMicLevel: Float = 0f
@@ -133,6 +150,16 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         onAudioWarning = { warning ->
             _uiState.update { it.copy(errorBanner = warning) }
         },
+        neuralTts = kokoroTtsService,
+        voiceConfigProvider = {
+            val s = _uiState.value.settings
+            VoicePlaybackConfig(
+                engineMode = s.voiceEngineMode,
+                packId = s.selectedVoicePackId,
+                voiceId = s.selectedVoiceId,
+                speed = s.speechSpeed,
+            )
+        },
     )
 
     init {
@@ -140,6 +167,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         val loadedSettings = memoryStore.loadSettings()
         animationController.reducedMotion = loadedSettings.reducedMotion
         localLlmService.syncCatalogStatus(loadedSettings.selectedModelId)
+        kokoroTtsService.syncCatalogStatus(loadedSettings.selectedVoicePackId, loadedSettings.selectedVoiceId)
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
@@ -173,9 +201,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deviceSnapshot(): DeviceResourceSnapshot = resourceMonitor.snapshot()
-
     fun modelStorageUsedBytes(): Long = downloadManager.totalStorageUsedBytes()
+    fun voiceStorageUsedBytes(): Long = voiceDownloadManager.totalStorageUsedBytes()
 
+    // LLM Model Manager actions
     fun selectLocalModel(modelId: String) {
         val spec = LocalModelCatalog.findById(modelId)
         val check = resourceMonitor.checkModelMemoryFit(spec)
@@ -187,13 +216,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startOrResumeModelDownload(modelId: String) {
-        downloadManager.startOrResumeDownload(modelId)
-    }
-
-    fun pauseModelDownload(modelId: String) {
-        downloadManager.pauseDownload(modelId)
-    }
+    fun startOrResumeModelDownload(modelId: String) = downloadManager.startOrResumeDownload(modelId)
+    fun pauseModelDownload(modelId: String) = downloadManager.pauseDownload(modelId)
 
     fun deleteLocalModel(modelId: String) {
         downloadManager.deleteModel(modelId) {
@@ -204,22 +228,77 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(sourceLabel = resolveSourceLabel(current)) }
     }
 
-    fun unloadLocalModel() {
-        localLlmService.unloadModel()
+    fun unloadLocalModel() = localLlmService.unloadModel()
+
+    // Voice Manager (Kokoro 82M) actions
+    fun selectVoiceEngineMode(mode: VoiceEngineMode) {
+        updateSettings(_uiState.value.settings.copy(voiceEngineMode = mode))
     }
 
+    fun selectVoicePack(packId: String) {
+        val spec = KokoroVoiceCatalog.findPackById(packId)
+        val updated = _uiState.value.settings.copy(selectedVoicePackId = spec.id)
+        updateSettings(updated)
+        kokoroTtsService.syncCatalogStatus(spec.id, updated.selectedVoiceId)
+    }
+
+    fun selectVoicePreset(voiceId: String) {
+        val voice = KokoroVoiceCatalog.findVoiceById(voiceId)
+        val updated = _uiState.value.settings.copy(selectedVoiceId = voice.id)
+        updateSettings(updated)
+        kokoroTtsService.syncCatalogStatus(updated.selectedVoicePackId, voice.id)
+    }
+
+    fun setSpeechSpeed(speed: Float) {
+        val clamped = KokoroVoiceCatalog.clampSpeed(speed)
+        updateSettings(_uiState.value.settings.copy(speechSpeed = clamped))
+    }
+
+    fun startOrResumeVoiceDownload(packId: String) = voiceDownloadManager.startOrResumeDownload(packId)
+    fun pauseVoiceDownload(packId: String) = voiceDownloadManager.pauseDownload(packId)
+
+    fun deleteVoicePack(packId: String) {
+        voiceDownloadManager.deletePack(packId) {
+            kokoroTtsService.unloadModelIfMatches(packId)
+        }
+        val current = _uiState.value.settings
+        kokoroTtsService.syncCatalogStatus(current.selectedVoicePackId, current.selectedVoiceId)
+    }
+
+    fun unloadVoiceModel() = kokoroTtsService.unloadModel()
+
+    fun previewVoice(voiceId: String = _uiState.value.settings.selectedVoiceId) {
+        val s = _uiState.value.settings
+        val voice = KokoroVoiceCatalog.findVoiceById(voiceId)
+        val phrase = KokoroVoiceCatalog.PREVIEW_PHRASE
+        animationController.setEmotionState(Emotion.HAPPY, 0.9f)
+        _uiState.update {
+            it.copy(
+                emotion = Emotion.HAPPY,
+                captionSpeaker = "Tess (${voice.displayName})",
+                captionText = phrase,
+                errorBanner = null,
+            )
+        }
+        speechController.previewVoice(s.selectedVoicePackId, voice.id, s.speechSpeed, phrase)
+    }
+
+    // Lifecycle hooks
     fun onAppForegrounded() {
         localLlmService.onAppForegrounded()
+        kokoroTtsService.onAppForegrounded()
     }
 
     fun onAppBackgrounded() {
         activeReplyJob?.cancel()
         localLlmService.onAppBackgrounded()
+        kokoroTtsService.onAppBackgrounded()
         speechController.stopSpeaking()
     }
 
     fun onTrimMemory(level: Int) {
         localLlmService.onTrimMemory(level)
+        kokoroTtsService.onTrimMemory(level)
     }
 
     /** Called on the Choreographer 60 FPS loop by TessFilamentRenderer. */
@@ -248,6 +327,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startListening() {
         localLlmService.cancelGeneration()
+        kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
         speechController.stopSpeaking()
         animationController.phase = ConversationPhase.LISTENING
@@ -265,6 +345,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopAllAudio() {
         localLlmService.cancelGeneration()
+        kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
         speechController.stopListening()
         speechController.stopSpeaking()
@@ -282,6 +363,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         val text = rawText.trim()
         if (text.isEmpty()) return
         localLlmService.cancelGeneration()
+        kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
         speechController.stopListening()
         speechController.stopSpeaking()
@@ -429,6 +511,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
         localLlmService.syncCatalogStatus(updated.selectedModelId)
+        kokoroTtsService.syncCatalogStatus(updated.selectedVoicePackId, updated.selectedVoiceId)
         _uiState.update {
             it.copy(
                 settings = updated,
@@ -437,19 +520,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun testVoice() {
-        val sample = "Hi! Can you hear me clearly? My voice and lip sync are working together."
-        animationController.setEmotionState(Emotion.HAPPY, 0.9f)
-        _uiState.update {
-            it.copy(
-                emotion = Emotion.HAPPY,
-                captionSpeaker = "Tess",
-                captionText = sample,
-                errorBanner = null,
-            )
-        }
-        speechController.speak(sample)
-    }
+    fun testVoice() = previewVoice()
 
     fun ttsStatusSummary(): String = speechController.getTtsStatusSummary()
 
@@ -470,7 +541,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         activeReplyJob?.cancel()
         downloadManager.shutdown()
+        voiceDownloadManager.shutdown()
         localLlmService.release()
+        kokoroTtsService.release()
         speechController.release()
     }
 }
