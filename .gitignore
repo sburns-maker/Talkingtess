@@ -1,9 +1,9 @@
 .env
 .env.*
 !.env.example
-assets/
+/assets/
 private/
-models/
+/models/
 *.sqlite*
 *.wav
 *.mp3
@@ -21,3 +21,18 @@ __pycache__/
 
 TalkingTess-local-assets.zip
 node_modules/
+
+# Android build artifacts & secrets (never commit signing keys or local paths)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/signing.properties
+*.jks
+*.keystore
+*.apk
+!android/app/src/main/res/**
+!android/app/src/main/assets/**
+!android/app/src/main/assets/models/**
+!docs/demo/**
+
