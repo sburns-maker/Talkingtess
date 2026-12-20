@@ -30,6 +30,15 @@ enum class BackendMode(val label: String) {
     OFFLINE_ONLY("Basic Offline Fallback"),
 }
 
+enum class GraphicsQuality(
+    val label: String,
+    val detail: String,
+) {
+    LOW("Battery Saver", "75% scale · 30 FPS cap"),
+    BALANCED("Balanced", "Adaptive 85–100% · FXAA · 30–60 FPS"),
+    HIGH("High Realism", "Native 100% · FXAA · Full lighting · 60 FPS"),
+}
+
 data class CompanionSettings(
     val backendMode: BackendMode = BackendMode.AUTO_SMART,
     val selectedModelId: String = "qwen3-1.7b-q4km",
@@ -47,6 +56,7 @@ data class CompanionSettings(
     val handsFreeLoop: Boolean = false,
     val showCaptions: Boolean = true,
     val reducedMotion: Boolean = false,
+    val graphicsQuality: GraphicsQuality = GraphicsQuality.BALANCED,
 )
 
 /**
@@ -252,6 +262,8 @@ class SqliteTessMemoryStore(context: Context) :
         val mode = runCatching { BackendMode.valueOf(modeName ?: "") }.getOrDefault(BackendMode.AUTO_SMART)
         val voiceModeName = prefs.getString("voice_engine_mode", VoiceEngineMode.AUTO_NEURAL.name)
         val voiceMode = runCatching { VoiceEngineMode.valueOf(voiceModeName ?: "") }.getOrDefault(VoiceEngineMode.AUTO_NEURAL)
+        val qualityName = prefs.getString("graphics_quality", GraphicsQuality.BALANCED.name)
+        val quality = runCatching { GraphicsQuality.valueOf(qualityName ?: "") }.getOrDefault(GraphicsQuality.BALANCED)
         return CompanionSettings(
             backendMode = mode,
             selectedModelId = prefs.getString("selected_model_id", "qwen3-1.7b-q4km") ?: "qwen3-1.7b-q4km",
@@ -271,6 +283,7 @@ class SqliteTessMemoryStore(context: Context) :
             handsFreeLoop = prefs.getBoolean("hands_free_loop", false),
             showCaptions = prefs.getBoolean("show_captions", true),
             reducedMotion = prefs.getBoolean("reduced_motion", false),
+            graphicsQuality = quality,
         )
     }
 
@@ -292,6 +305,7 @@ class SqliteTessMemoryStore(context: Context) :
             .putBoolean("hands_free_loop", s.handsFreeLoop)
             .putBoolean("show_captions", s.showCaptions)
             .putBoolean("reduced_motion", s.reducedMotion)
+            .putString("graphics_quality", s.graphicsQuality.name)
             .apply()
     }
 }

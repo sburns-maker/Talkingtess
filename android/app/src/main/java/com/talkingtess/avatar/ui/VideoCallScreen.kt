@@ -74,6 +74,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -110,6 +111,7 @@ import com.talkingtess.avatar.llm.ModelDownloadState
 import com.talkingtess.avatar.llm.ModelDownloadStatus
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
+import com.talkingtess.avatar.memory.GraphicsQuality
 import com.talkingtess.avatar.renderer.AvatarSessionGuard
 import com.talkingtess.avatar.renderer.TessFilamentRenderer
 import com.talkingtess.avatar.speech.KokoroVoiceCatalog
@@ -238,6 +240,7 @@ fun VideoCallScreen(
                 TessFilamentRenderer(
                     context = context,
                     diagnosticMode = diagnosticMode,
+                    initialGraphicsQuality = uiState.settings.graphicsQuality,
                     onPoseProvider = { dt -> viewModel.stepAnimationFrame(dt) },
                     onFpsSample = { fps -> viewModel.updateFps(fps) },
                     onFirstFrame = { avatarReady = true },
@@ -248,6 +251,9 @@ fun VideoCallScreen(
                         avatarEnabled = false
                     },
                 )
+            }
+            LaunchedEffect(filamentRenderer, uiState.settings.graphicsQuality) {
+                filamentRenderer.setGraphicsQuality(uiState.settings.graphicsQuality)
             }
             DisposableEffect(filamentRenderer, lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
@@ -1153,6 +1159,32 @@ private fun SettingsSheet(
 
         HorizontalDivider(color = GlassBorder)
         Text("3D Renderer & Diagnostics", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Text("Graphics quality", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            GraphicsQuality.entries.forEach { preset ->
+                FilterChip(
+                    selected = draft.graphicsQuality == preset,
+                    onClick = {
+                        draft = draft.copy(graphicsQuality = preset)
+                        onSaveSettings(draft)
+                    },
+                    label = { Text(preset.label, fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AccentTeal.copy(alpha = 0.25f),
+                        selectedLabelColor = AccentTeal,
+                        labelColor = TextPrimary,
+                    ),
+                )
+            }
+        }
+        Text(
+            text = "${draft.graphicsQuality.detail}${if (state.fps > 0) " · Live: ${state.fps} FPS" else ""}",
+            fontSize = 11.sp,
+            color = AccentTeal,
+        )
         Text("Last 3D checkpoint: ${TessDiagnostics.lastStage()}", fontSize = 12.sp, color = TextSecondary)
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

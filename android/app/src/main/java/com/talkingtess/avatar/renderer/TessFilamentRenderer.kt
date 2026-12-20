@@ -26,19 +26,21 @@ import com.google.android.filament.gltfio.ResourceLoader
 import com.google.android.filament.gltfio.UbershaderProvider
 import com.talkingtess.avatar.animation.AvatarPose
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
+import com.talkingtess.avatar.memory.GraphicsQuality
 import java.nio.ByteBuffer
 
 /**
  * Hardware-accelerated Google Filament 1.70.0 PBR 3D avatar renderer.
  *
  * Preserves the physical-device-verified opaque OpenGL swapchain & sheen-free glTF asset
- * while restoring full 53-blendshape ARKit facial animation, 5-bone skeletal motion,
- * accurate eye-bone gaze axes, AgX Punchy tone mapping, FXAA anti-aliasing, and a natural
- * zoomed-out video-call camera framing Tess's full head, shoulders, and upper chest.
+ * while providing full 53-blendshape ARKit facial animation, 5-bone skeletal motion,
+ * calibrated eye-to-camera contact, sunlit home-study lighting, adjustable graphics quality
+ * (Battery Saver / Balanced / High Realism), and chest-up 50mm video-call framing.
  */
 class TessFilamentRenderer(
     private val context: Context,
     private val diagnosticMode: String = "OpenGL model",
+    private val initialGraphicsQuality: GraphicsQuality = GraphicsQuality.BALANCED,
     private val onPoseProvider: (dtSec: Float) -> AvatarPose,
     private val onFpsSample: (fps: Int) -> Unit = {},
     private val onFirstFrame: () -> Unit = {},
@@ -49,7 +51,11 @@ class TessFilamentRenderer(
     companion object {
         private const val TAG = "TessFilamentRenderer"
         private const val MODEL_ASSET_PATH = "models/tess_v2.glb"
+        private const val LOW_QUALITY_FRAME_INTERVAL_NS = 31_500_000L // ~30 FPS battery saver cap
     }
+
+    @Volatile
+    private var graphicsQuality: GraphicsQuality = initialGraphicsQuality
 
     private var engine: Engine? = null
     private var renderer: Renderer? = null
@@ -168,6 +174,53 @@ class TessFilamentRenderer(
         }
     }
 
+    /** Live-updates Filament resolution scaling, anti-aliasing, and frame pacing on the main thread. */
+    fun setGraphicsQuality(quality: GraphicsQuality) {
+        if (graphicsQuality == quality && view != null) {
+            applyGraphicsQuality(quality)
+            return
+        }
+        graphicsQuality = quality
+        applyGraphicsQuality(quality)
+        TessDiagnostics.record("GL", "Graphics quality set to ${quality.name} (${quality.detail})")
+    }
+
+    private fun applyGraphicsQuality(preset: GraphicsQuality) {
+        val vw = view ?: return
+        runCatching {
+            val dynRes = View.DynamicResolutionOptions().apply {
+                when (preset) {
+                    GraphicsQuality.LOW -> {
+                        enabled = true
+                        minScale = 0.75f
+                        maxScale = 0.75f
+                        sharpness = 0.85f
+                        quality = View.QualityLevel.LOW
+                    }
+                    GraphicsQuality.BALANCED -> {
+                        enabled = true
+                        minScale = 0.85f
+                        maxScale = 1.0f
+                        sharpness = 0.90f
+                        quality = View.QualityLevel.MEDIUM
+                    }
+                    GraphicsQuality.HIGH -> {
+                        enabled = false
+                        minScale = 1.0f
+                        maxScale = 1.0f
+                        sharpness = 1.0f
+                        quality = View.QualityLevel.HIGH
+                    }
+                }
+            }
+            vw.dynamicResolutionOptions = dynRes
+            vw.antiAliasing = if (preset == GraphicsQuality.LOW) View.AntiAliasing.NONE else View.AntiAliasing.FXAA
+            vw.dithering = View.Dithering.TEMPORAL
+        }.onFailure { t ->
+            Log.w(TAG, "Failed to apply graphics quality $preset", t)
+        }
+    }
+
     fun startLoop() {
         if (running || !initialized || failed) return
         running = true
@@ -184,8 +237,11 @@ class TessFilamentRenderer(
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!running || !initialized || failed) return
-        // Target smooth ~30 FPS cap matching verified Samsung physical-device thermal/battery profile
-        if (lastFrameNanos != 0L && frameTimeNanos - lastFrameNanos < 30_000_000L) {
+        // Battery Saver caps at ~30 FPS; Balanced & High run uncapped vsync (30–60 FPS)
+        if (graphicsQuality == GraphicsQuality.LOW &&
+            lastFrameNanos != 0L &&
+            frameTimeNanos - lastFrameNanos < LOW_QUALITY_FRAME_INTERVAL_NS
+        ) {
             Choreographer.getInstance().postFrameCallback(this)
             return
         }
@@ -295,6 +351,7 @@ class TessFilamentRenderer(
                 dithering = View.Dithering.TEMPORAL
                 colorGrading = this@TessFilamentRenderer.colorGrading
             }
+            applyGraphicsQuality(graphicsQuality)
 
             checkpoint("opaque swapchain creation")
             surface = Surface(st)
@@ -311,7 +368,10 @@ class TessFilamentRenderer(
             initialized = true
             firstFrame = true
             morphWarningLogged = false
-            TessDiagnostics.record("GL", "Initialized cleanly (${surfaceWidth}x${surfaceHeight}) mode=$diagnosticMode")
+            TessDiagnostics.record(
+                "GL",
+                "Initialized cleanly (${surfaceWidth}x${surfaceHeight}) mode=$diagnosticMode quality=${graphicsQuality.name}"
+            )
             true
         } catch (t: Exception) {
             reportFailure("initialization", t)
@@ -323,14 +383,14 @@ class TessFilamentRenderer(
     }
 
     private fun setupStudioLighting(eng: Engine, sc: Scene) {
-        // 1. Warm sunlit home-study Spherical Harmonics IBL (calibrated to prevent blown-out chalky skin)
+        // 1. Warm sunlit home-study Spherical Harmonics IBL (soft airy bounce matching tess_safe_portrait.jpg)
         val shBands = floatArrayOf(
-            // L0: soft neutral-warm room ambient
-            0.76f, 0.74f, 0.73f,
-            // L1: soft directional window warmth from upper-right
-            0.13f, 0.12f, 0.11f,
-            0.09f, 0.09f, 0.10f,
-            0.20f, 0.19f, 0.17f,
+            // L0: soft warm sunlit room ambient
+            0.84f, 0.80f, 0.76f,
+            // L1: directional daylight warmth from upper-right window
+            0.14f, 0.13f, 0.11f,
+            0.10f, 0.10f, 0.10f,
+            0.22f, 0.20f, 0.17f,
             // L2: gentle tonal variation
             0.05f, 0.04f, 0.03f,
             0.03f, 0.03f, 0.02f,
@@ -340,7 +400,7 @@ class TessFilamentRenderer(
         )
         indirectLight = IndirectLight.Builder()
             .irradiance(3, shBands)
-            .intensity(16_500f)
+            .intensity(18_500f)
             .build(eng)
         sc.indirectLight = indirectLight
 
@@ -348,42 +408,42 @@ class TessFilamentRenderer(
         val key = EntityManager.get().create()
         lightEntities.add(key)
         LightManager.Builder(LightManager.Type.DIRECTIONAL)
-            .color(1.0f, 0.96f, 0.91f)
-            .intensity(52_000f)
-            .direction(-0.46f, -0.28f, -0.84f)
+            .color(1.0f, 0.96f, 0.90f)
+            .intensity(50_000f)
+            .direction(-0.48f, -0.26f, -0.84f)
             .castShadows(false)
             .build(eng, key)
         sc.addEntity(key)
 
-        // 3. Soft Cool Ambient Fill Light (left-front, preserves natural fair cool complexion)
+        // 3. Soft Daylight Room Fill Light (left-front, softens shadows smoothly across cheeks)
         val fill = EntityManager.get().create()
         lightEntities.add(fill)
         LightManager.Builder(LightManager.Type.POINT)
-            .color(0.90f, 0.95f, 1.0f)
-            .intensity(17_000f)
-            .position(-0.65f, 0.08f, 0.78f)
-            .falloff(3.4f)
+            .color(0.94f, 0.96f, 1.0f)
+            .intensity(20_000f)
+            .position(-0.64f, 0.10f, 0.78f)
+            .falloff(3.5f)
             .build(eng, fill)
         sc.addEntity(fill)
 
-        // 4. Hair Separation Rim Light (warm halo separating blonde hair from backdrop)
+        // 4. Platinum Hair Separation Rim Light (warm golden halo separating blonde waves from backdrop)
         val rim = EntityManager.get().create()
         lightEntities.add(rim)
         LightManager.Builder(LightManager.Type.POINT)
-            .color(1.0f, 0.94f, 0.85f)
-            .intensity(34_000f)
-            .position(0.36f, 0.44f, -0.54f)
-            .falloff(3.0f)
+            .color(1.0f, 0.95f, 0.87f)
+            .intensity(38_000f)
+            .position(0.32f, 0.44f, -0.56f)
+            .falloff(3.2f)
             .build(eng, rim)
         sc.addEntity(rim)
 
-        // 5. Dedicated Soft Cornea Catchlight (brings her blue-green eyes alive)
+        // 5. Crisp Cornea Catchlight (brings Tess's blue-green eyes alive without harsh glare)
         val catchLight = EntityManager.get().create()
         lightEntities.add(catchLight)
         LightManager.Builder(LightManager.Type.POINT)
             .color(1.0f, 0.99f, 0.97f)
-            .intensity(7_500f)
-            .position(0.18f, 0.12f, 0.65f)
+            .intensity(8_200f)
+            .position(0.16f, 0.12f, 0.62f)
             .falloff(2.2f)
             .build(eng, catchLight)
         sc.addEntity(catchLight)
@@ -591,8 +651,8 @@ class TessFilamentRenderer(
             cam.setProjection(40.0, aspect, 0.08, 10.0, Camera.Fov.VERTICAL)
         }
         cam.lookAt(
-            0.0, 0.030, 0.96,   // 96 cm distance at natural eye level (+0.030 m)
-            0.0, -0.070, 0.0,   // centered on neck/upper-chest for comfortable headroom
+            0.0, 0.028, 0.94,   // 94 cm distance at natural eye level (+0.028 m)
+            0.0, -0.068, 0.0,   // centered on neck/upper-chest for comfortable headroom
             0.0, 1.0, 0.0,
         )
     }

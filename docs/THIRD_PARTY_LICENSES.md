@@ -36,21 +36,32 @@ SOFTWARE.
 
 ---
 
-## 2. Google Filament (`filament-android`, `gltfio-android`, `filament-utils-android` 1.56.0)
+## 2. Google Filament (`filament-android`, `gltfio-android`, `filament-utils-android` 1.70.0)
 
 - **Source:** https://github.com/google/filament
 - **License:** Apache License 2.0 (Copyright Google LLC)
 
 ---
 
-## 3. AndroidX, Jetpack Compose, Material 3, Kotlin Coroutines & OkHttp
+## 3. AndroidX, Jetpack Compose, Material 3, Kotlin Coroutines, OkHttp & Commons Compress
 
 - **AndroidX / Jetpack Compose / Material 3:** Apache License 2.0 (Copyright The Android Open Source Project)
 - **Kotlin Standard Library & Coroutines:** Apache License 2.0 (Copyright JetBrains s.r.o.)
 - **OkHttp 4.12.0:** Apache License 2.0 (Copyright Square, Inc.)
+- **Apache Commons Compress 1.27.1:** Apache License 2.0 (Copyright The Apache Software Foundation)
 
 ---
 
-## 4. Character Textures, Hair, Clothing & Studio Backdrop
+## 4. On-Device AI & Offline Neural Speech
 
-- **Canonical Tess Facial Appearance:** Projected PBR skin, blue-green iris, platinum-champagne blonde hair strand atlas, charcoal knit sweater, and sunlit bokeh backdrop (`studio_backdrop.jpg`) were generated specifically for TalkingTess v2 from the repository owner's authorized canonical Tess reference photographs. No third-party stock photos or restricted commercial 3D assets are bundled.
+- **llama.cpp & ggml:** MIT License (Copyright 2023–2026 The ggml authors) — https://github.com/ggml-org/llama.cpp
+- **Qwen3 model weights** (optional runtime download, not bundled in APK): Apache License 2.0 (Alibaba Cloud / Qwen Team)
+- **sherpa-onnx v2.0.4** (GPL-free Android static AAR): Apache License 2.0 (Copyright Xiaomi Corporation / Next-gen Kaldi team) — https://github.com/k2-fsa/sherpa-onnx
+- **ONNX Runtime** (statically linked inside `libsherpa-onnx-jni.so`): MIT License (Copyright Microsoft Corporation) — https://github.com/microsoft/onnxruntime
+- **Kokoro-82M voice weights & English Text Normalization FST** (optional runtime download, not bundled in APK): Apache License 2.0 — https://huggingface.co/hexgrad/Kokoro-82M
+
+---
+
+## 5. Character Textures, Hair, Clothing & Studio Backdrop (v2.3.0 Living Avatar)
+
+- **Canonical Tess Facial Appearance:** Projected PBR skin, blue-green slate-teal iris, platinum-champagne blonde hair card atlas, wispy flyaway layer, sculpted feminine charcoal ribbed knit sweater, shaded ivory teeth, and warm sunlit home-study backdrop (`studio_backdrop.jpg`) were procedurally built for TalkingTess v2.3.0 from the repository owner's authorized canonical Tess reference photographs (`tools/build_tess_textures_v3.py`, `tools/build_tess_canonical_glb.py`). No third-party stock photos or restricted commercial 3D assets are bundled.

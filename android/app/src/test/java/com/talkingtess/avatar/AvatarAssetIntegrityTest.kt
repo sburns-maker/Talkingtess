@@ -88,6 +88,12 @@ class AvatarAssetIntegrityTest {
             assertTrue("Missing morph target '$expected' in tess_v2.glb", expected in exportedTargetNames)
         }
 
+        // Verify v2.3.0 Living Avatar meshes are all present
+        val meshNames = (0 until meshes.length()).map { meshes.getJSONObject(it).optString("name") }.toSet()
+        for (reqMesh in listOf("HeadMesh", "LeftEyeMesh", "RightEyeMesh", "SweaterMesh", "HairCapMesh", "HairCardsMesh", "HairWispsMesh", "BackdropMesh")) {
+            assertTrue("Missing mesh '$reqMesh' in tess_v2.glb (found: $meshNames)", reqMesh in meshNames)
+        }
+
         // Verify studio backdrop and upgraded fallback portrait drawables exist
         val backdrop = File("src/main/res/drawable/studio_backdrop.jpg")
         assertTrue("Studio backdrop drawable missing", backdrop.isFile && backdrop.length() > 20_000L)

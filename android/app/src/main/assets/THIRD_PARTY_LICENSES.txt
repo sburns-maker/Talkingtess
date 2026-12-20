@@ -86,3 +86,9 @@ SOFTWARE.
 11. Apache Commons Compress (1.27.1, streaming .tar.bz2 extraction)
     https://commons.apache.org/proper/commons-compress/
     Apache License 2.0 (Copyright The Apache Software Foundation)
+
+12. Canonical Tess v2.3.0 Living Avatar Textures, Hair, Clothing & Backdrop
+    Procedurally constructed for TalkingTess from the repository owner's authorized
+    canonical Tess reference photographs (tools/build_tess_textures_v3.py and
+    tools/build_tess_canonical_glb.py). No restricted third-party 3D assets or
+    stock imagery are bundled.

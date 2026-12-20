@@ -348,11 +348,11 @@ class LipSyncEngine {
 
             // 3. Direct acoustic formant reinforcement when PCM audio is available
             if (env != null && env.rms > 0.04f) {
-                val vowelBoost = env.lowEnergy * 0.28f
-                val fricBoost = env.highZcr * env.rms * 0.24f
+                val vowelBoost = env.lowEnergy * 0.22f
+                val fricBoost = env.highZcr * env.rms * 0.20f
                 currentWeights[BlendshapeIndex.JAW_OPEN] =
-                    (currentWeights[BlendshapeIndex.JAW_OPEN] * 0.72f + vowelBoost + env.rms * 0.22f)
-                        .coerceIn(0f, 0.78f)
+                    (currentWeights[BlendshapeIndex.JAW_OPEN] * 0.72f + vowelBoost + env.rms * 0.16f)
+                        .coerceIn(0f, 0.56f)
                 currentWeights[BlendshapeIndex.MOUTH_STRETCH_L] =
                     max(currentWeights[BlendshapeIndex.MOUTH_STRETCH_L], fricBoost)
                 currentWeights[BlendshapeIndex.MOUTH_STRETCH_R] =
@@ -430,11 +430,11 @@ class LipSyncEngine {
         when (v) {
             Viseme.SIL -> Unit
             Viseme.PP -> { // Bilabial lip press (M/B/P)
-                add(BlendshapeIndex.MOUTH_CLOSE, 0.72f)
-                add(BlendshapeIndex.MOUTH_PRESS_L, 0.65f)
-                add(BlendshapeIndex.MOUTH_PRESS_R, 0.65f)
-                add(BlendshapeIndex.MOUTH_ROLL_UPPER, 0.28f)
-                add(BlendshapeIndex.MOUTH_ROLL_LOWER, 0.30f)
+                add(BlendshapeIndex.MOUTH_CLOSE, 0.55f)
+                add(BlendshapeIndex.MOUTH_PRESS_L, 0.42f)
+                add(BlendshapeIndex.MOUTH_PRESS_R, 0.42f)
+                add(BlendshapeIndex.MOUTH_ROLL_UPPER, 0.18f)
+                add(BlendshapeIndex.MOUTH_ROLL_LOWER, 0.20f)
             }
             Viseme.FF -> { // Lower lip tucked gently against upper teeth (F/V)
                 add(BlendshapeIndex.JAW_OPEN, 0.12f)
@@ -463,57 +463,57 @@ class LipSyncEngine {
                 add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.16f)
             }
             Viseme.CH -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.22f)
-                add(BlendshapeIndex.MOUTH_FUNNEL, 0.58f)
-                add(BlendshapeIndex.MOUTH_PUCKER, 0.24f)
-                add(BlendshapeIndex.MOUTH_SHRUG_UPPER, 0.22f)
+                add(BlendshapeIndex.JAW_OPEN, 0.18f)
+                add(BlendshapeIndex.MOUTH_FUNNEL, 0.44f)
+                add(BlendshapeIndex.MOUTH_PUCKER, 0.20f)
+                add(BlendshapeIndex.MOUTH_SHRUG_UPPER, 0.16f)
             }
             Viseme.SS -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.14f)
-                add(BlendshapeIndex.MOUTH_STRETCH_L, 0.42f)
-                add(BlendshapeIndex.MOUTH_STRETCH_R, 0.42f)
-                add(BlendshapeIndex.MOUTH_UPPER_UP_L, 0.18f)
-                add(BlendshapeIndex.MOUTH_UPPER_UP_R, 0.18f)
-                add(BlendshapeIndex.MOUTH_LOWER_DOWN_L, 0.22f)
-                add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.22f)
+                add(BlendshapeIndex.JAW_OPEN, 0.12f)
+                add(BlendshapeIndex.MOUTH_STRETCH_L, 0.36f)
+                add(BlendshapeIndex.MOUTH_STRETCH_R, 0.36f)
+                add(BlendshapeIndex.MOUTH_UPPER_UP_L, 0.14f)
+                add(BlendshapeIndex.MOUTH_UPPER_UP_R, 0.14f)
+                add(BlendshapeIndex.MOUTH_LOWER_DOWN_L, 0.18f)
+                add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.18f)
             }
             Viseme.RR -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.22f)
-                add(BlendshapeIndex.MOUTH_FUNNEL, 0.36f)
-                add(BlendshapeIndex.MOUTH_PUCKER, 0.28f)
+                add(BlendshapeIndex.JAW_OPEN, 0.18f)
+                add(BlendshapeIndex.MOUTH_FUNNEL, 0.30f)
+                add(BlendshapeIndex.MOUTH_PUCKER, 0.22f)
             }
             Viseme.AA -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.62f)
-                add(BlendshapeIndex.MOUTH_LOWER_DOWN_L, 0.34f)
-                add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.34f)
-                add(BlendshapeIndex.MOUTH_UPPER_UP_L, 0.16f)
-                add(BlendshapeIndex.MOUTH_UPPER_UP_R, 0.16f)
+                add(BlendshapeIndex.JAW_OPEN, 0.48f)
+                add(BlendshapeIndex.MOUTH_LOWER_DOWN_L, 0.26f)
+                add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.26f)
+                add(BlendshapeIndex.MOUTH_UPPER_UP_L, 0.12f)
+                add(BlendshapeIndex.MOUTH_UPPER_UP_R, 0.12f)
             }
             Viseme.EE -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.28f)
-                add(BlendshapeIndex.MOUTH_STRETCH_L, 0.45f)
-                add(BlendshapeIndex.MOUTH_STRETCH_R, 0.45f)
-                add(BlendshapeIndex.MOUTH_SMILE_L, 0.26f)
-                add(BlendshapeIndex.MOUTH_SMILE_R, 0.26f)
-                add(BlendshapeIndex.MOUTH_LOWER_DOWN_L, 0.22f)
-                add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.22f)
+                add(BlendshapeIndex.JAW_OPEN, 0.22f)
+                add(BlendshapeIndex.MOUTH_STRETCH_L, 0.38f)
+                add(BlendshapeIndex.MOUTH_STRETCH_R, 0.38f)
+                add(BlendshapeIndex.MOUTH_SMILE_L, 0.22f)
+                add(BlendshapeIndex.MOUTH_SMILE_R, 0.22f)
+                add(BlendshapeIndex.MOUTH_LOWER_DOWN_L, 0.18f)
+                add(BlendshapeIndex.MOUTH_LOWER_DOWN_R, 0.18f)
             }
             Viseme.IH -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.24f)
-                add(BlendshapeIndex.MOUTH_STRETCH_L, 0.30f)
-                add(BlendshapeIndex.MOUTH_STRETCH_R, 0.30f)
-                add(BlendshapeIndex.MOUTH_SMILE_L, 0.18f)
-                add(BlendshapeIndex.MOUTH_SMILE_R, 0.18f)
+                add(BlendshapeIndex.JAW_OPEN, 0.19f)
+                add(BlendshapeIndex.MOUTH_STRETCH_L, 0.26f)
+                add(BlendshapeIndex.MOUTH_STRETCH_R, 0.26f)
+                add(BlendshapeIndex.MOUTH_SMILE_L, 0.16f)
+                add(BlendshapeIndex.MOUTH_SMILE_R, 0.16f)
             }
             Viseme.OH -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.48f)
-                add(BlendshapeIndex.MOUTH_FUNNEL, 0.62f)
-                add(BlendshapeIndex.MOUTH_PUCKER, 0.24f)
+                add(BlendshapeIndex.JAW_OPEN, 0.36f)
+                add(BlendshapeIndex.MOUTH_FUNNEL, 0.48f)
+                add(BlendshapeIndex.MOUTH_PUCKER, 0.20f)
             }
             Viseme.OU -> {
-                add(BlendshapeIndex.JAW_OPEN, 0.22f)
-                add(BlendshapeIndex.MOUTH_PUCKER, 0.72f)
-                add(BlendshapeIndex.MOUTH_FUNNEL, 0.42f)
+                add(BlendshapeIndex.JAW_OPEN, 0.18f)
+                add(BlendshapeIndex.MOUTH_PUCKER, 0.58f)
+                add(BlendshapeIndex.MOUTH_FUNNEL, 0.34f)
             }
         }
     }

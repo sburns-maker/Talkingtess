@@ -131,17 +131,17 @@ class FacialAnimationController(
             val lt = elapsedSec - laughStartSec
             if (lt in 0f..laughDurationSec) {
                 val env = sin((lt / laughDurationSec) * PI.toFloat()).coerceAtLeast(0f)
-                val pulse = (0.5f + 0.5f * sin(lt * 2f * PI.toFloat() * 4.4f)) * env
+                val pulse = (0.5f + 0.5f * sin(lt * 2f * PI.toFloat() * 4.1f)) * env
                 laughBounce = pulse
-                targetMorphs[BlendshapeIndex.JAW_OPEN] = max(targetMorphs[BlendshapeIndex.JAW_OPEN], 0.14f + 0.24f * pulse)
-                targetMorphs[BlendshapeIndex.MOUTH_SMILE_L] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_L], 0.78f + 0.12f * env)
-                targetMorphs[BlendshapeIndex.MOUTH_SMILE_R] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_R], 0.80f + 0.12f * env)
-                targetMorphs[BlendshapeIndex.CHEEK_SQUINT_L] = max(targetMorphs[BlendshapeIndex.CHEEK_SQUINT_L], 0.58f + 0.16f * pulse)
-                targetMorphs[BlendshapeIndex.CHEEK_SQUINT_R] = max(targetMorphs[BlendshapeIndex.CHEEK_SQUINT_R], 0.58f + 0.16f * pulse)
-                targetMorphs[BlendshapeIndex.EYE_SQUINT_L] = max(targetMorphs[BlendshapeIndex.EYE_SQUINT_L], 0.42f + 0.16f * pulse)
-                targetMorphs[BlendshapeIndex.EYE_SQUINT_R] = max(targetMorphs[BlendshapeIndex.EYE_SQUINT_R], 0.42f + 0.16f * pulse)
-                targetMorphs[BlendshapeIndex.BROW_INNER_UP_L] = max(targetMorphs[BlendshapeIndex.BROW_INNER_UP_L], 0.18f * env)
-                targetMorphs[BlendshapeIndex.BROW_INNER_UP_R] = max(targetMorphs[BlendshapeIndex.BROW_INNER_UP_R], 0.18f * env)
+                targetMorphs[BlendshapeIndex.JAW_OPEN] = max(targetMorphs[BlendshapeIndex.JAW_OPEN], 0.12f + 0.18f * pulse)
+                targetMorphs[BlendshapeIndex.MOUTH_SMILE_L] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_L], 0.62f + 0.10f * env)
+                targetMorphs[BlendshapeIndex.MOUTH_SMILE_R] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_R], 0.64f + 0.10f * env)
+                targetMorphs[BlendshapeIndex.CHEEK_SQUINT_L] = max(targetMorphs[BlendshapeIndex.CHEEK_SQUINT_L], 0.46f + 0.14f * pulse)
+                targetMorphs[BlendshapeIndex.CHEEK_SQUINT_R] = max(targetMorphs[BlendshapeIndex.CHEEK_SQUINT_R], 0.46f + 0.14f * pulse)
+                targetMorphs[BlendshapeIndex.EYE_SQUINT_L] = max(targetMorphs[BlendshapeIndex.EYE_SQUINT_L], 0.34f + 0.12f * pulse)
+                targetMorphs[BlendshapeIndex.EYE_SQUINT_R] = max(targetMorphs[BlendshapeIndex.EYE_SQUINT_R], 0.34f + 0.12f * pulse)
+                targetMorphs[BlendshapeIndex.BROW_INNER_UP_L] = max(targetMorphs[BlendshapeIndex.BROW_INNER_UP_L], 0.14f * env)
+                targetMorphs[BlendshapeIndex.BROW_INNER_UP_R] = max(targetMorphs[BlendshapeIndex.BROW_INNER_UP_R], 0.14f * env)
             } else if (lt > laughDurationSec) {
                 emotion = Emotion.HAPPY
             }
@@ -159,9 +159,11 @@ class FacialAnimationController(
 
         when (phase) {
             ConversationPhase.IDLE -> {
-                // Relaxed warm living presence
-                targetMorphs[BlendshapeIndex.MOUTH_SMILE_L] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_L], 0.13f)
-                targetMorphs[BlendshapeIndex.MOUTH_SMILE_R] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_R], 0.14f)
+                // Relaxed warm living presence with soft resting eyelids (eliminates wide-eyed stare)
+                targetMorphs[BlendshapeIndex.MOUTH_SMILE_L] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_L], 0.14f)
+                targetMorphs[BlendshapeIndex.MOUTH_SMILE_R] = max(targetMorphs[BlendshapeIndex.MOUTH_SMILE_R], 0.15f)
+                targetMorphs[BlendshapeIndex.EYE_SQUINT_L] = max(targetMorphs[BlendshapeIndex.EYE_SQUINT_L], 0.07f)
+                targetMorphs[BlendshapeIndex.EYE_SQUINT_R] = max(targetMorphs[BlendshapeIndex.EYE_SQUINT_R], 0.07f)
             }
             ConversationPhase.LISTENING -> {
                 // Attentive head tilt + engaged brow & warm listening expression
@@ -342,13 +344,16 @@ class FacialAnimationController(
             }
         }
 
-        // Organic low-frequency posture sway (non-repeating prime frequencies)
-        val idleYaw = (0.028f * sin(elapsedSec * 0.37f) + 0.014f * sin(elapsedSec * 0.83f)) * motionScale
-        val idlePitch = (0.016f * sin(elapsedSec * 0.29f) + 0.010f * breathWave) * motionScale
-        val idleRoll = (0.022f * sin(elapsedSec * 0.31f + 1.1f) + 0.010f * cos(elapsedSec * 0.67f)) * motionScale
+        // Organic non-repetitive multi-octave value noise for subtle living posture & shoulder motion
+        val idleYaw = (0.030f * organicNoise(elapsedSec * 0.24f, 11) +
+            0.014f * organicNoise(elapsedSec * 0.58f, 23)) * motionScale
+        val idlePitch = (0.018f * organicNoise(elapsedSec * 0.21f, 37) +
+            0.010f * breathWave) * motionScale
+        val idleRoll = (0.024f * organicNoise(elapsedSec * 0.23f, 53) +
+            0.010f * organicNoise(elapsedSec * 0.49f, 71)) * motionScale
 
         // Laugh tilts head slightly back & bounces shoulders
-        val laughPitch = 0.055f * laughBounce * motionScale
+        val laughPitch = 0.042f * laughBounce * motionScale
 
         val totalHeadPitch = headPitchSpring.step(idlePitch + phaseHeadPitch + nodOffset + laughPitch, dt)
         val totalHeadYaw = headYawSpring.step(idleYaw + phaseHeadYaw, dt)
@@ -362,14 +367,17 @@ class FacialAnimationController(
         val headYaw = totalHeadYaw * 0.62f
         val headRoll = totalHeadRoll * 0.62f
 
-        // Counter-rotate eyes partially against head turns so Tess maintains natural eye contact!
-        val eyeContactCompYaw = -totalHeadYaw * 0.55f
-        val eyeContactCompPitch = -totalHeadPitch * 0.45f
-        val convergence = 0.022f // Subtle inward convergence toward camera (~60cm)
+        // Counter-rotate eyes against head turns so Tess maintains warm eye contact with the camera!
+        // Camera sits at y=+0.028m, z=+0.94m; eye centers are y=+0.035m, z=+0.0845m, x=±0.0307m:
+        //   neutral pitch = atan((0.028 - 0.035) / 0.8555) ≈ -0.008 rad (calibrated slightly warmer: -0.006f)
+        //   convergence   = atan(0.0307 / 0.8555) ≈ 0.036 rad (relaxed warm gaze: 0.034f)
+        val eyeContactCompYaw = -totalHeadYaw * 0.58f
+        val eyeContactCompPitch = -totalHeadPitch * 0.48f
+        val convergence = 0.034f
 
-        val leftEyeYaw = (gazeYaw + eyeContactCompYaw - convergence).coerceIn(-0.28f, 0.28f)
-        val rightEyeYaw = (gazeYaw + eyeContactCompYaw + convergence).coerceIn(-0.28f, 0.28f)
-        val eyePitch = (gazePitch + eyeContactCompPitch - 0.028f).coerceIn(-0.20f, 0.20f)
+        val leftEyeYaw = (gazeYaw + eyeContactCompYaw - convergence).coerceIn(-0.26f, 0.26f)
+        val rightEyeYaw = (gazeYaw + eyeContactCompYaw + convergence).coerceIn(-0.26f, 0.26f)
+        val eyePitch = (gazePitch + eyeContactCompPitch - 0.006f).coerceIn(-0.18f, 0.18f)
 
         // Step all 53 critically-damped blendshape springs
         for (i in 0 until BlendshapeIndex.COUNT) {
@@ -384,15 +392,30 @@ class FacialAnimationController(
             neckPitch = neckPitch,
             neckYaw = neckYaw,
             neckRoll = neckRoll,
-            chestBreathY = (0.0028f * breathWave + 0.0035f * laughBounce) * motionScale,
-            chestBreathScale = 1f + 0.006f * breathWave,
-            chestSwayYaw = idleYaw * 0.22f,
-            chestSwayRoll = idleRoll * 0.25f,
+            chestBreathY = (0.0032f * breathWave + 0.0030f * laughBounce) * motionScale,
+            chestBreathScale = 1f + 0.007f * breathWave,
+            chestSwayYaw = idleYaw * 0.24f,
+            chestSwayRoll = idleRoll * 0.26f,
             leftEyePitch = eyePitch,
             leftEyeYaw = leftEyeYaw,
             rightEyePitch = eyePitch,
             rightEyeYaw = rightEyeYaw,
         )
+    }
+
+    /** Deterministic seeded 1D smoothstep value noise in [-1, 1] for non-repetitive organic motion. */
+    private fun organicNoise(t: Float, seed: Int): Float {
+        val i = kotlin.math.floor(t).toInt()
+        val f = t - i
+        val u = f * f * (3f - 2f * f)
+        fun hash(n: Int): Float {
+            var x = n * 374761393 + seed * 668265263
+            x = (x xor (x ushr 13)) * 1274126177
+            return ((x xor (x ushr 16)) and 0x7FFF).toFloat() / 16383.5f - 1f
+        }
+        val a = hash(i)
+        val b = hash(i + 1)
+        return a + (b - a) * u
     }
 
     private fun computeBlinkCurve(age: Float, closeEnd: Float, holdEnd: Float, total: Float): Float =
@@ -413,82 +436,84 @@ class FacialAnimationController(
         fun set(idx: Int, v: Float) { out[idx] = max(out[idx], (v * k).coerceIn(0f, 1f)) }
         when (emo) {
             Emotion.NEUTRAL -> {
-                set(BlendshapeIndex.MOUTH_SMILE_L, 0.08f)
-                set(BlendshapeIndex.MOUTH_SMILE_R, 0.09f)
+                set(BlendshapeIndex.MOUTH_SMILE_L, 0.10f)
+                set(BlendshapeIndex.MOUTH_SMILE_R, 0.11f)
+                set(BlendshapeIndex.EYE_SQUINT_L, 0.06f)
+                set(BlendshapeIndex.EYE_SQUINT_R, 0.06f)
             }
             Emotion.WARM -> {
-                set(BlendshapeIndex.MOUTH_SMILE_L, 0.26f)
-                set(BlendshapeIndex.MOUTH_SMILE_R, 0.28f)
-                set(BlendshapeIndex.CHEEK_SQUINT_L, 0.14f)
-                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.14f)
+                set(BlendshapeIndex.MOUTH_SMILE_L, 0.24f)
+                set(BlendshapeIndex.MOUTH_SMILE_R, 0.26f)
+                set(BlendshapeIndex.CHEEK_SQUINT_L, 0.12f)
+                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.12f)
                 set(BlendshapeIndex.EYE_SQUINT_L, 0.10f)
                 set(BlendshapeIndex.EYE_SQUINT_R, 0.10f)
-                set(BlendshapeIndex.MOUTH_DIMPLE_L, 0.10f)
-                set(BlendshapeIndex.MOUTH_DIMPLE_R, 0.10f)
+                set(BlendshapeIndex.MOUTH_DIMPLE_L, 0.08f)
+                set(BlendshapeIndex.MOUTH_DIMPLE_R, 0.08f)
             }
             Emotion.HAPPY -> {
-                set(BlendshapeIndex.MOUTH_SMILE_L, 0.62f)
-                set(BlendshapeIndex.MOUTH_SMILE_R, 0.65f)
-                set(BlendshapeIndex.CHEEK_SQUINT_L, 0.44f)
-                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.44f)
-                set(BlendshapeIndex.EYE_SQUINT_L, 0.28f)
-                set(BlendshapeIndex.EYE_SQUINT_R, 0.28f)
-                set(BlendshapeIndex.BROW_OUTER_UP_L, 0.14f)
-                set(BlendshapeIndex.BROW_OUTER_UP_R, 0.14f)
-                set(BlendshapeIndex.JAW_OPEN, 0.10f)
+                set(BlendshapeIndex.MOUTH_SMILE_L, 0.52f)
+                set(BlendshapeIndex.MOUTH_SMILE_R, 0.54f)
+                set(BlendshapeIndex.CHEEK_SQUINT_L, 0.36f)
+                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.36f)
+                set(BlendshapeIndex.EYE_SQUINT_L, 0.24f)
+                set(BlendshapeIndex.EYE_SQUINT_R, 0.24f)
+                set(BlendshapeIndex.BROW_OUTER_UP_L, 0.12f)
+                set(BlendshapeIndex.BROW_OUTER_UP_R, 0.12f)
+                set(BlendshapeIndex.JAW_OPEN, 0.08f)
             }
             Emotion.LAUGHING -> {
-                set(BlendshapeIndex.MOUTH_SMILE_L, 0.80f)
-                set(BlendshapeIndex.MOUTH_SMILE_R, 0.82f)
-                set(BlendshapeIndex.CHEEK_SQUINT_L, 0.60f)
-                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.60f)
-                set(BlendshapeIndex.EYE_SQUINT_L, 0.42f)
-                set(BlendshapeIndex.EYE_SQUINT_R, 0.42f)
-                set(BlendshapeIndex.MOUTH_UPPER_UP_L, 0.18f)
-                set(BlendshapeIndex.MOUTH_UPPER_UP_R, 0.18f)
-                set(BlendshapeIndex.JAW_OPEN, 0.22f)
+                set(BlendshapeIndex.MOUTH_SMILE_L, 0.68f)
+                set(BlendshapeIndex.MOUTH_SMILE_R, 0.70f)
+                set(BlendshapeIndex.CHEEK_SQUINT_L, 0.50f)
+                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.50f)
+                set(BlendshapeIndex.EYE_SQUINT_L, 0.36f)
+                set(BlendshapeIndex.EYE_SQUINT_R, 0.36f)
+                set(BlendshapeIndex.MOUTH_UPPER_UP_L, 0.14f)
+                set(BlendshapeIndex.MOUTH_UPPER_UP_R, 0.14f)
+                set(BlendshapeIndex.JAW_OPEN, 0.18f)
             }
             Emotion.EMPATHETIC -> {
-                set(BlendshapeIndex.BROW_INNER_UP_L, 0.34f)
-                set(BlendshapeIndex.BROW_INNER_UP_R, 0.34f)
+                set(BlendshapeIndex.BROW_INNER_UP_L, 0.30f)
+                set(BlendshapeIndex.BROW_INNER_UP_R, 0.30f)
                 set(BlendshapeIndex.MOUTH_SMILE_L, 0.16f)
                 set(BlendshapeIndex.MOUTH_SMILE_R, 0.16f)
                 set(BlendshapeIndex.EYE_SQUINT_L, 0.12f)
                 set(BlendshapeIndex.EYE_SQUINT_R, 0.12f)
             }
             Emotion.CURIOUS -> {
-                set(BlendshapeIndex.BROW_OUTER_UP_L, 0.36f)
-                set(BlendshapeIndex.BROW_INNER_UP_L, 0.24f)
+                set(BlendshapeIndex.BROW_OUTER_UP_L, 0.32f)
+                set(BlendshapeIndex.BROW_INNER_UP_L, 0.20f)
                 set(BlendshapeIndex.BROW_DOWN_R, 0.08f)
-                set(BlendshapeIndex.EYE_WIDE_L, 0.14f)
-                set(BlendshapeIndex.EYE_WIDE_R, 0.10f)
+                set(BlendshapeIndex.EYE_WIDE_L, 0.10f)
+                set(BlendshapeIndex.EYE_WIDE_R, 0.07f)
                 set(BlendshapeIndex.MOUTH_SMILE_L, 0.14f)
                 set(BlendshapeIndex.MOUTH_SMILE_R, 0.18f)
             }
             Emotion.THOUGHTFUL -> {
-                set(BlendshapeIndex.BROW_INNER_UP_L, 0.20f)
+                set(BlendshapeIndex.BROW_INNER_UP_L, 0.18f)
                 set(BlendshapeIndex.BROW_DOWN_L, 0.12f)
-                set(BlendshapeIndex.BROW_DOWN_R, 0.15f)
-                set(BlendshapeIndex.MOUTH_PRESS_L, 0.18f)
-                set(BlendshapeIndex.MOUTH_PRESS_R, 0.18f)
-                set(BlendshapeIndex.MOUTH_PUCKER, 0.10f)
+                set(BlendshapeIndex.BROW_DOWN_R, 0.14f)
+                set(BlendshapeIndex.MOUTH_PRESS_L, 0.16f)
+                set(BlendshapeIndex.MOUTH_PRESS_R, 0.16f)
+                set(BlendshapeIndex.MOUTH_PUCKER, 0.08f)
             }
             Emotion.SURPRISED -> {
-                set(BlendshapeIndex.BROW_INNER_UP_L, 0.55f)
-                set(BlendshapeIndex.BROW_INNER_UP_R, 0.55f)
-                set(BlendshapeIndex.BROW_OUTER_UP_L, 0.50f)
-                set(BlendshapeIndex.BROW_OUTER_UP_R, 0.50f)
-                set(BlendshapeIndex.EYE_WIDE_L, 0.45f)
-                set(BlendshapeIndex.EYE_WIDE_R, 0.45f)
-                set(BlendshapeIndex.JAW_OPEN, 0.24f)
-                set(BlendshapeIndex.MOUTH_FUNNEL, 0.22f)
+                set(BlendshapeIndex.BROW_INNER_UP_L, 0.46f)
+                set(BlendshapeIndex.BROW_INNER_UP_R, 0.46f)
+                set(BlendshapeIndex.BROW_OUTER_UP_L, 0.42f)
+                set(BlendshapeIndex.BROW_OUTER_UP_R, 0.42f)
+                set(BlendshapeIndex.EYE_WIDE_L, 0.34f)
+                set(BlendshapeIndex.EYE_WIDE_R, 0.34f)
+                set(BlendshapeIndex.JAW_OPEN, 0.20f)
+                set(BlendshapeIndex.MOUTH_FUNNEL, 0.18f)
             }
             Emotion.PLAYFUL -> {
-                set(BlendshapeIndex.MOUTH_SMILE_L, 0.34f)
-                set(BlendshapeIndex.MOUTH_SMILE_R, 0.52f) // Subtle playful asymmetric smirk!
-                set(BlendshapeIndex.MOUTH_DIMPLE_R, 0.26f)
-                set(BlendshapeIndex.BROW_OUTER_UP_R, 0.24f)
-                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.24f)
+                set(BlendshapeIndex.MOUTH_SMILE_L, 0.30f)
+                set(BlendshapeIndex.MOUTH_SMILE_R, 0.46f) // Subtle playful asymmetric smirk!
+                set(BlendshapeIndex.MOUTH_DIMPLE_R, 0.22f)
+                set(BlendshapeIndex.BROW_OUTER_UP_R, 0.22f)
+                set(BlendshapeIndex.CHEEK_SQUINT_R, 0.22f)
                 set(BlendshapeIndex.EYE_SQUINT_L, 0.14f)
                 set(BlendshapeIndex.EYE_SQUINT_R, 0.20f)
             }
