@@ -129,11 +129,12 @@ fun VideoCallScreen(
             },
         )
     }
+    var diagnosticMode by remember { mutableStateOf("OpenGL empty") }
     var avatarEnabled by remember { mutableStateOf(false) }
     var avatarReady by remember { mutableStateOf(false) }
     var avatarMessage by remember {
         mutableStateOf(
-            if (avatarGuard.wasInterrupted) "Previous 3D session did not close cleanly. Portrait mode is active."
+            if (avatarGuard.wasInterrupted) "Previous 3D session interrupted. Last checkpoint: " + context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE).getString("last_stage", "No checkpoint recorded")
             else null
         )
     }
@@ -175,6 +176,7 @@ fun VideoCallScreen(
             val filamentRenderer = remember(context) {
                 TessFilamentRenderer(
                     context = context,
+                    diagnosticMode = diagnosticMode,
                     onPoseProvider = { dt -> viewModel.stepAnimationFrame(dt) },
                     onFpsSample = { fps -> viewModel.updateFps(fps) },
                     onFirstFrame = { avatarReady = true },
@@ -224,6 +226,13 @@ fun VideoCallScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (!avatarEnabled) {
+                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("OpenGL empty", "Vulkan empty", "OpenGL model", "Vulkan model").forEach { mode ->
+                        FilterChip(selected = diagnosticMode == mode, onClick = { diagnosticMode = mode }, label = { Text(mode) })
+                    }
+                }
+            }
             // A GPU failure must never take away the chat/voice controls.
             Row(
                 modifier = Modifier
@@ -243,6 +252,7 @@ fun VideoCallScreen(
                         avatarReady = false
                         avatarEnabled = false
                     } else if (avatarGuard.begin()) {
+                        context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE).edit().putString("last_stage", "Requested $diagnosticMode").commit()
                         avatarMessage = null
                         avatarReady = false
                         avatarEnabled = true
@@ -861,6 +871,11 @@ private fun SettingsSheet(
         }
 
         HorizontalDivider(color = GlassBorder)
+        val context = LocalContext.current
+        Text("Last 3D checkpoint: " + context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE).getString("last_stage", "None"), color = TextSecondary)
+        OutlinedButton(onClick = {
+            runCatching { context.startActivity(android.content.Intent("com.android.settings.TTS_SETTINGS")) }
+        }) { Text("Android voice settings") }
 
         SettingSwitchRow("Speak replies aloud", draft.speakReplies) {
             draft = draft.copy(speakReplies = it); onSaveSettings(draft)
