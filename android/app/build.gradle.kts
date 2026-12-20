@@ -93,7 +93,7 @@ android {
     }
 }
 
-val filamentVersion = "1.56.0"
+val filamentVersion = "1.70.0"
 
 dependencies {
     // Google Filament PBR 3D Rendering + glTF 2.0 + KTX/Math utilities
