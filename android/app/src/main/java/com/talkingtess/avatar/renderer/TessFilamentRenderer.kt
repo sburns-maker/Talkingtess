@@ -41,6 +41,7 @@ import java.nio.ByteBuffer
  */
 class TessFilamentRenderer(
     private val context: Context,
+    private val diagnosticMode: String = "OpenGL empty",
     private val onPoseProvider: (dtSec: Float) -> AvatarPose,
     private val onFpsSample: (fps: Int) -> Unit = {},
     private val onFirstFrame: () -> Unit = {},
@@ -241,8 +242,8 @@ class TessFilamentRenderer(
             // No native library loads in the class initializer or before user opt-in.
             checkpoint("native library initialization")
             Gltfio.init()
-            checkpoint("OpenGL engine creation")
-            val eng = Engine.create(Engine.Backend.OPENGL)
+            checkpoint("$diagnosticMode engine creation")
+            val eng = Engine.create(if (diagnosticMode.startsWith("Vulkan")) Engine.Backend.VULKAN else Engine.Backend.OPENGL)
             engine = eng
             checkpoint("renderer and scene creation")
             renderer = eng.createRenderer()
@@ -274,9 +275,9 @@ class TessFilamentRenderer(
             swapChain = eng.createSwapChain(surface!!)
 
             checkpoint("lighting setup")
-            setupStudioLighting(eng, scene!!)
+            if (diagnosticMode.endsWith("model")) setupStudioLighting(eng, scene!!)
             checkpoint("model loading")
-            loadTessAvatarAsset(eng, scene!!)
+            if (diagnosticMode.endsWith("model")) loadTessAvatarAsset(eng, scene!!)
             checkpoint("camera setup")
             updateViewportAndCamera(surfaceWidth, surfaceHeight)
             initialized = true
