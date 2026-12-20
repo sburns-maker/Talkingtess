@@ -94,6 +94,12 @@ class TessFilamentRenderer(
     private val tmpResult = FloatArray(16)
 
     private var attachedView: TextureView? = null
+    private val diagnostics = context.getSharedPreferences("tess_renderer_diagnostics", Context.MODE_PRIVATE)
+    private fun checkpoint(stage: String) {
+        check(diagnostics.edit().putString("last_stage", stage).commit()) { "Cannot persist renderer checkpoint" }
+        Log.i(TAG, stage)
+    }
+
     private var initialized = false
     private var failed = false
     private var cleanupFailed = false
@@ -108,7 +114,7 @@ class TessFilamentRenderer(
     fun attachTo(textureView: TextureView) {
         check(attachedView == null) { "Renderer already attached" }
         attachedView = textureView
-        textureView.isOpaque = false
+        textureView.isOpaque = true
         textureView.surfaceTextureListener = this
         if (textureView.isAvailable && textureView.surfaceTexture != null) {
             onSurfaceTextureAvailable(
@@ -163,6 +169,10 @@ class TessFilamentRenderer(
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!running || !initialized || failed) return
+        if (lastFrameNanos != 0L && frameTimeNanos - lastFrameNanos < 32_000_000L) {
+            Choreographer.getInstance().postFrameCallback(this)
+            return
+        }
         try {
             renderFrame(frameTimeNanos)
         } catch (t: RuntimeException) {
@@ -187,17 +197,20 @@ class TessFilamentRenderer(
         lastFrameNanos = frameTimeNanos
 
         // 1. Compute live animated pose (eyes, blinks, brows, lips, jaw, breathing, posture)
-        val pose = onPoseProvider(dtSec)
-        applyPoseToAsset(eng, pose)
+        // Static diagnostic pass: isolate rendering from morph and skeletal JNI calls.
 
         // 2. Render frame cleanly
+        if (firstFrame) checkpoint("first beginFrame")
         if (rend.beginFrame(sc, frameTimeNanos)) {
             try {
+                if (firstFrame) checkpoint("first render")
                 rend.render(vw)
             } finally {
+                if (firstFrame) checkpoint("first endFrame")
                 rend.endFrame()
             }
             if (firstFrame) {
+                checkpoint("first frame submitted")
                 firstFrame = false
                 onFirstFrame()
             }
@@ -226,14 +239,17 @@ class TessFilamentRenderer(
         if (engine != null) return initialized
         return try {
             // No native library loads in the class initializer or before user opt-in.
+            checkpoint("native library initialization")
             Gltfio.init()
-            val eng = Engine.create()
+            checkpoint("OpenGL engine creation")
+            val eng = Engine.create(Engine.Backend.OPENGL)
             engine = eng
+            checkpoint("renderer and scene creation")
             renderer = eng.createRenderer()
             renderer!!.apply {
                 clearOptions = Renderer.ClearOptions().apply {
                     clear = true
-                    clearColor = floatArrayOf(0f, 0f, 0f, 0f)
+                    clearColor = floatArrayOf(0.08f, 0.08f, 0.08f, 1f)
                 }
             }
             scene = eng.createScene()
@@ -243,24 +259,25 @@ class TessFilamentRenderer(
                 setExposure(16f, 1f / 125f, 100f)
             }
             // Hold each owned resource immediately, including on partial initialization.
+            checkpoint("view creation")
             view = eng.createView()
             view!!.apply {
                 scene = this@TessFilamentRenderer.scene
                 camera = this@TessFilamentRenderer.camera
-                blendMode = View.BlendMode.TRANSLUCENT
-                antiAliasing = View.AntiAliasing.FXAA
-                dithering = View.Dithering.TEMPORAL
-                this@TessFilamentRenderer.colorGrading = ColorGrading.Builder()
-                    .toneMapper(ToneMapper.Agx())
-                    .build(eng)
-                setColorGrading(this@TessFilamentRenderer.colorGrading)
+                blendMode = View.BlendMode.OPAQUE
+                antiAliasing = View.AntiAliasing.NONE
+                dithering = View.Dithering.NONE
             }
 
+            checkpoint("opaque swapchain creation")
             surface = Surface(st)
-            swapChain = eng.createSwapChain(surface!!, SwapChainFlags.CONFIG_TRANSPARENT)
+            swapChain = eng.createSwapChain(surface!!)
 
+            checkpoint("lighting setup")
             setupStudioLighting(eng, scene!!)
+            checkpoint("model loading")
             loadTessAvatarAsset(eng, scene!!)
+            checkpoint("camera setup")
             updateViewportAndCamera(surfaceWidth, surfaceHeight)
             initialized = true
             firstFrame = true
@@ -304,7 +321,7 @@ class TessFilamentRenderer(
             .color(1.0f, 0.96f, 0.92f)
             .intensity(78_000f)
             .direction(-0.48f, -0.30f, -0.82f)
-            .castShadows(true)
+            .castShadows(false)
             .build(eng, key)
         sc.addEntity(key)
 
@@ -348,56 +365,21 @@ class TessFilamentRenderer(
             put(bytes)
             rewind()
         }
+        checkpoint("material provider creation")
         materialProvider = UbershaderProvider(eng)
         assetLoader = AssetLoader(eng, materialProvider!!, EntityManager.get())
         resourceLoader = ResourceLoader(eng)
 
+        checkpoint("GLB parsing")
         val asset = assetLoader!!.createAsset(buffer)
             ?: throw IllegalStateException("Could not parse $MODEL_ASSET_PATH")
         filamentAsset = asset
+        checkpoint("GLB resource upload")
         resourceLoader!!.loadResources(asset)
         sc.addEntities(asset.entities)
 
-        // Bind all morph-target renderable entities by glTF morph target name
-        morphBindings.clear()
-        val rm = eng.renderableManager
-        for (entity in asset.entities) {
-            val inst = rm.getInstance(entity)
-            if (inst == 0) continue
-            val morphCount = rm.getMorphTargetCount(inst)
-            if (morphCount <= 0) continue
-            val names = asset.getMorphTargetNames(entity)
-            val map = IntArray(morphCount) { slot ->
-                val n = names.getOrNull(slot) ?: ""
-                BlendshapeIndex.BY_NAME[n] ?: -1
-            }
-            morphBindings.add(MorphBinding(entity, map, FloatArray(morphCount)))
-            Log.i(TAG, "Bound morph entity=$entity with $morphCount ARKit targets")
-        }
-
-        // Bind skeletal bones and snapshot their exact rest-pose local matrices
-        val tm = eng.transformManager
-        fun bindBone(name: String): BoneBinding? {
-            val e = asset.getFirstEntityByName(name)
-            if (e == 0) return null
-            val inst = tm.getInstance(e)
-            if (inst == 0) return null
-            val rest = FloatArray(16)
-            tm.getTransform(inst, rest)
-            return BoneBinding(e, rest)
-        }
-        boneChest = bindBone("Chest")
-        boneNeck = bindBone("Neck")
-        boneHead = bindBone("Head")
-        boneLeftEye = bindBone("LeftEye")
-        boneRightEye = bindBone("RightEye")
-        // Bind the names and rest transforms before discarding source data.
+        checkpoint("static model attached")
         asset.releaseSourceData()
-        Log.i(
-            TAG,
-            "Bound skeleton bones: Chest=${boneChest != null}, Neck=${boneNeck != null}, " +
-                "Head=${boneHead != null}, Eyes=${boneLeftEye != null && boneRightEye != null}"
-        )
     }
 
     private fun applyPoseToAsset(eng: Engine, pose: AvatarPose) {
@@ -504,6 +486,7 @@ class TessFilamentRenderer(
         initialized = false
         val eng = engine ?: return !cleanupFailed
         try {
+            checkpoint("renderer teardown")
             // Filament's transparent-view sample explicitly waits for the driver before
             // Android is allowed to release the SurfaceTexture.
             swapChain?.let {
@@ -543,6 +526,7 @@ class TessFilamentRenderer(
                 EntityManager.get().destroy(cameraEntity)
             }
             eng.destroy()
+            checkpoint("renderer teardown complete")
         } catch (t: RuntimeException) {
             cleanupFailed = true
             Log.e(TAG, "3D avatar cleanup incomplete", t)
