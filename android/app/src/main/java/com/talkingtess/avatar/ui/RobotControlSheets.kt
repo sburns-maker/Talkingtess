@@ -236,6 +236,7 @@ fun RobotSettingsAndDiagnosticsSheet(
     val benchRunning by viewModel.gpuBenchmarkRunning.collectAsState()
     val ttsStats by viewModel.neuralTtsStats.collectAsState()
     val activeVoice by viewModel.activeVoiceState.collectAsState()
+    val offlineListening by viewModel.speechController.offlineListening.state.collectAsState()
     val latencySummary by viewModel.latencySummary.collectAsState()
     val reflexProgress by viewModel.reflexCacheProgress.collectAsState()
     val cloudUsage by viewModel.cloudUsage.collectAsState()
@@ -543,6 +544,23 @@ fun RobotSettingsAndDiagnosticsSheet(
             }
             ToggleRow("Reduced motion", s.reducedMotion) {
                 viewModel.updateSettings(s.copy(reducedMotion = it))
+            }
+        }
+
+        SettingsSectionCard("Offline Listening (experimental)") {
+            Text("English streaming speech recognition runs directly on this phone. No microphone audio is sent to a server by this engine.", fontSize = 12.sp, color = SheetMuted)
+            Text(offlineListening.detail, fontSize = 12.sp, color = if (offlineListening.ready) SheetCyan else SheetMuted)
+            if (!offlineListening.ready) {
+                Button(
+                    enabled = !offlineListening.downloading && !benchRunning,
+                    onClick = { viewModel.speechController.offlineListening.download() },
+                ) { Text(if (offlineListening.downloading) "Downloading…" else "Download English model (~73 MB)") }
+            } else {
+                ToggleRow("Use local streaming listener", offlineListening.enabled) { enabled ->
+                    viewModel.stopAllAudio()
+                    viewModel.speechController.setOfflineListeningEnabled(enabled)
+                }
+                Text("Applies on the next Talk / Arm. If unavailable, falls back to Android on-device speech recognition only. Disable to restore the original behavior.", fontSize = 11.sp, color = SheetMuted)
             }
         }
 
