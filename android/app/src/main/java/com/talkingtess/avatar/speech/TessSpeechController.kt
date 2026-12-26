@@ -103,6 +103,8 @@ class TessSpeechController(
 
     private var audioFocusRequest: AudioFocusRequest? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var recognizerRetry: Runnable? = null
+    private var recognizerRetryCount = 0
     private var tts: TextToSpeech? = null
     private var ttsState: TtsState = TtsState.INITIALIZING
     private var activeEnginePackage: String? = null
@@ -483,6 +485,8 @@ class TessSpeechController(
     fun startListening(localOnly: Boolean = false) {
         val action = Runnable {
             try {
+                recognizerRetry?.let { mainHandler.removeCallbacks(it) }
+                recognizerRetry = null
                 startListeningInternal(localOnly)
             } catch (t: Throwable) {
                 destroyRecognizer()
@@ -548,8 +552,19 @@ class TessSpeechController(
                 isListening = false
                 onListeningRms(0f)
                 TessDiagnostics.record("MIC", "onError code=$error")
-                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                    destroyRecognizer()
+                destroyRecognizer()
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED) {
+                    if (recognizerRetryCount < 2 && !released) {
+                        recognizerRetryCount++
+                        val retry = Runnable {
+                            recognizerRetry = null
+                            if (!released) startListening(localOnly)
+                        }
+                        recognizerRetry = retry
+                        mainHandler.postDelayed(retry, 900L * recognizerRetryCount)
+                        TessDiagnostics.record("MIC-RECOVERY", "Retry $recognizerRetryCount/2, localOnly=$localOnly")
+                        return
+                    }
                 }
                 val msg = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
@@ -569,6 +584,7 @@ class TessSpeechController(
                 cancelVadPolling()
                 isListening = false
                 onListeningRms(0f)
+                recognizerRetryCount = 0
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()?.trim().orEmpty()
                 TessDiagnostics.record("MIC", "Results len=${text.length}")
@@ -641,6 +657,9 @@ class TessSpeechController(
 
     fun stopListening() {
         val action = Runnable {
+            recognizerRetry?.let { mainHandler.removeCallbacks(it) }
+            recognizerRetry = null
+            recognizerRetryCount = 0
             cancelVadPolling()
             isListening = false
             onListeningRms(0f)
