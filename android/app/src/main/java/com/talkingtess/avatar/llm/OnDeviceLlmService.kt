@@ -40,6 +40,20 @@ class OnDeviceLlmService(
         private const val DEFAULT_BATCH_SIZE = 256
     }
 
+    private val safetyPrefs = context.applicationContext.getSharedPreferences("tess_gpu_safety_v281", Context.MODE_PRIVATE)
+    fun consumeInterruptedGpuWork(): String? {
+        val stage = safetyPrefs.getString("pending_stage", null) ?: return null
+        safetyPrefs.edit().remove("pending_stage").commit()
+        forceCpuAfterMemoryPressure = true
+        TessDiagnostics.record("GPU-SAFE", "Interrupted during $stage; CPU recovery selected", syncPersist = true)
+        return stage
+    }
+    private fun markGpuWork(stage: String) {
+        check(safetyPrefs.edit().putString("pending_stage", stage).commit()) { "Cannot save GPU checkpoint" }
+        TessDiagnostics.record("GPU-SAFE", stage, syncPersist = true)
+    }
+    private fun clearGpuWork() { safetyPrefs.edit().remove("pending_stage").commit() }
+
     private val nativeLibDir: String = runCatching {
         context.applicationContext?.applicationInfo?.nativeLibraryDir ?: context.applicationInfo.nativeLibraryDir
     }.getOrDefault("")
@@ -235,10 +249,9 @@ class OnDeviceLlmService(
     }
 
     /**
-     * Benchmarks CPU-only (0 layers), Partial GPU (~50% layers), and Full GPU (99 layers)
-     * on the currently installed GGUF model, then restores the user's configured mode.
+     * Runs one selected benchmark at a time; full GPU offload is disabled.
      */
-    suspend fun runGpuOffloadBenchmark(modelId: String, contextSize: Int): List<GpuBenchmarkRow> {
+    suspend fun runGpuOffloadBenchmark(modelId: String, contextSize: Int, gpu: Boolean = false): List<GpuBenchmarkRow> {
         if (!LlamaNativeBridge.isAvailable) {
             return listOf(
                 GpuBenchmarkRow(
@@ -276,26 +289,35 @@ class OnDeviceLlmService(
                 )
             )
 
-        _benchmarkRunning.value = true
-        val savedMode = configuredBackendMode
-        val savedLayers = configuredGpuLayers
+        if (!_benchmarkRunning.compareAndSet(false, true)) return _benchmarkResults.value
+        val caller = currentCoroutineContext()
         val benchPrompt = "<|im_start|>system\nYou are Tess. Reply concisely.<|im_end|>\n" +
             "<|im_start|>user\nGive me one witty sentence about desk robots.<|im_end|>\n" +
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-        val configs = listOf(
-            Triple("CPU (0 layers)", ComputeBackendMode.CPU_ONLY, 0),
-            Triple("Partial GPU (14 layers)", ComputeBackendMode.VULKAN_GPU, 14),
-            Triple("Full GPU (All layers)", ComputeBackendMode.VULKAN_GPU, DeviceResourceMonitor.FULL_GPU_LAYERS),
-        )
+        val configs = listOf(if (gpu) Triple("GPU (4 layers)", ComputeBackendMode.VULKAN_GPU, 4)
+            else Triple("CPU (0 layers)", ComputeBackendMode.CPU_ONLY, 0))
         return try {
             withContext(workerDispatcher) {
+                val rows = mutableListOf<GpuBenchmarkRow>()
+                markGpuWork("benchmark ${if (gpu) "GPU 4 layers" else "CPU"}")
+                try {
                 ensureBackendInitialized()
                 val probe = refreshGpuProbe()
-                val rows = mutableListOf<GpuBenchmarkRow>()
                 val benchCtx = contextSize.coerceIn(512, 1024)
                 val benchThreads = resourceMonitor.snapshot().recommendedThreads
 
                 for ((label, mode, reqLayers) in configs) {
+                    val snap = resourceMonitor.snapshot()
+                    if (snap.lowMemory || snap.availableRamMb < 2500L || snap.thermalLevel >= 2 ||
+                        spec.displayName.contains("4B", ignoreCase = true) || coordinator.isTtsSynthesizing()) {
+                        rows += GpuBenchmarkRow(label = label, requestedLayers = reqLayers,
+                            verifiedBackend = "Skipped", usingGpu = false, offloadedLayers = 0, totalLayers = 0,
+                            loadTimeMs = 0L, ttftMs = 0.0, tokensPerSec = 0.0, generatedTokens = 0,
+                            ramAvailAfterMb = snap.availableRamMb,
+                            error = "Cool phone, free 2.5 GB RAM and use 0.6B or 1.7B")
+                        continue
+                    }
+                    if (!caller.isActive) break
                     if (mode == ComputeBackendMode.VULKAN_GPU && !probe.gpuAvailable) {
                         rows += GpuBenchmarkRow(
                             label = label,
@@ -320,7 +342,7 @@ class OnDeviceLlmService(
                         modelPath = modelFile.absolutePath,
                         nCtx = benchCtx,
                         nThreads = benchThreads,
-                        nBatch = DEFAULT_BATCH_SIZE,
+                        nBatch = 64,
                         backendMode = mode.nativeValue,
                         nGpuLayers = reqLayers,
                     )
@@ -345,15 +367,16 @@ class OnDeviceLlmService(
                     val status = NativeBackendStatus.fromJson(
                         runCatching { LlamaNativeBridge.nativeGetBackendStatus() }.getOrDefault("{}")
                     )
+                    val deadline = android.os.SystemClock.elapsedRealtime() + 20_000L
                     val genStats = LlamaNativeBridge.nativeGenerateStream(
                         prompt = benchPrompt,
-                        maxTokens = 24,
+                        maxTokens = 16,
                         temperature = 0.2f,
                         topP = 0.85f,
                         topK = 20,
                         repeatPenalty = 1.1f,
                         callback = object : TokenCallback {
-                            override fun onToken(token: String): Boolean = true
+                            override fun onToken(token: String): Boolean = caller.isActive && android.os.SystemClock.elapsedRealtime() < deadline
                         },
                     )
                     rows += GpuBenchmarkRow(
@@ -369,15 +392,12 @@ class OnDeviceLlmService(
                         generatedTokens = genStats.generatedTokens,
                         ramAvailAfterMb = resourceMonitor.snapshot().availableRamMb,
                         fallbackReason = status.fallbackReason,
-                        error = genStats.error.ifBlank { null },
+                        error = genStats.error.ifBlank { if (genStats.cancelled) "Cancelled or deadline reached" else null },
                     )
                 }
 
                 // Force reload with saved user configuration on next turn.
-                unloadModelOnWorker()
-                configuredBackendMode = savedMode
-                configuredGpuLayers = savedLayers
-                _benchmarkResults.value = rows
+                _benchmarkResults.update { old -> old.filterNot { it.requestedLayers == (if (gpu) 4 else 0) } + rows }
                 TessDiagnostics.record(
                     "LLM-BENCH",
                     rows.joinToString(" | ") { r ->
@@ -388,8 +408,22 @@ class OnDeviceLlmService(
                         )
                     }
                 )
-                rows
+                _benchmarkResults.value
+                } finally {
+                    unloadModelOnWorker()
+                    clearGpuWork()
+                }
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val row = GpuBenchmarkRow(label = "Benchmark", requestedLayers = if (gpu) 4 else 0,
+                verifiedBackend = "Failed", usingGpu = false, offloadedLayers = 0, totalLayers = 0,
+                loadTimeMs = 0L, ttftMs = 0.0, tokensPerSec = 0.0, generatedTokens = 0,
+                ramAvailAfterMb = resourceMonitor.snapshot().availableRamMb, error = e.message ?: "Benchmark failed")
+            _benchmarkResults.update { it.filterNot { r -> r.requestedLayers == row.requestedLayers } + row }
+            TessDiagnostics.record("LLM-BENCH", row.error.orEmpty(), syncPersist = true)
+            _benchmarkResults.value
         } finally {
             _benchmarkRunning.value = false
         }
@@ -473,6 +507,8 @@ class OnDeviceLlmService(
             val thinkFilter = ThinkTagFilter()
             val visibleBuilder = StringBuilder()
 
+            val guardGeneration = _stats.value.usingGpu
+            if (guardGeneration) markGpuWork("GPU generation: ${spec.displayName}")
             coordinator.setLlmGenerating(true)
             val nativeStats = try {
                 LlamaNativeBridge.nativeGenerateStream(
@@ -498,6 +534,7 @@ class OnDeviceLlmService(
                 )
             } finally {
                 coordinator.setLlmGenerating(false)
+                if (guardGeneration) clearGpuWork()
             }
 
             val tail = thinkFilter.flush()
@@ -592,7 +629,7 @@ class OnDeviceLlmService(
         val snap = resourceMonitor.snapshot()
         val tier = DeviceProfile.detect(totalRamMb = snap.totalRamMb, cpuCores = snap.cpuCores)
         val effectiveMode = if (forceCpuAfterMemoryPressure) ComputeBackendMode.CPU_ONLY else configuredBackendMode
-        val effectiveGpuLayers = DeviceResourceMonitor.resolveGpuLayers(
+        val requestedGpuLayers = DeviceResourceMonitor.resolveGpuLayers(
             tier = tier,
             backendMode = effectiveMode,
             requestedLayers = configuredGpuLayers,
@@ -600,6 +637,7 @@ class OnDeviceLlmService(
             availableRamMb = snap.availableRamMb,
             thermalLevel = snap.thermalLevel,
         )
+        val effectiveGpuLayers = GpuHotfixPolicy.limitLayers(requestedGpuLayers, snap.availableRamMb, snap.lowMemory, snap.thermalLevel)
 
         if (loadedModelId == spec.id &&
             loadedModelPath == modelFile.absolutePath &&
@@ -628,14 +666,20 @@ class OnDeviceLlmService(
             "Loading ${spec.displayName} ctx=$nCtx threads=${snap.recommendedThreads} mode=${effectiveMode.name} " +
                 "gpuLayers=$effectiveGpuLayers availRam=${snap.availableRamMb}MB thermal=${snap.thermalStatusLabel}"
         )
-        val ok = LlamaNativeBridge.nativeLoadModel(
+        val guardLoad = effectiveGpuLayers > 0 || _stats.value.usingGpu
+        if (guardLoad) markGpuWork("model load: ${spec.displayName}, $effectiveGpuLayers GPU layers")
+        val ok = try {
+            LlamaNativeBridge.nativeLoadModel(
             modelPath = modelFile.absolutePath,
             nCtx = nCtx,
             nThreads = snap.recommendedThreads,
             nBatch = DEFAULT_BATCH_SIZE,
             backendMode = effectiveMode.nativeValue,
             nGpuLayers = effectiveGpuLayers,
-        )
+            )
+        } finally {
+            if (guardLoad) clearGpuWork()
+        }
         val loadMs = System.currentTimeMillis() - startMs
         if (!ok) {
             val err = LlamaNativeBridge.nativeGetLastError().ifEmpty { "Failed to load ${spec.displayName}" }
