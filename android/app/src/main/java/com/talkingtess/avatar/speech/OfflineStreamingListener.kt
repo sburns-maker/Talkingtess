@@ -47,7 +47,7 @@ class OfflineListeningModel(context: Context) {
             Part("tokens.txt", null, 65_536),
         )
         internal fun validTokens(lines: List<String>): Boolean {
-            if (lines.size != 501 || lines.take(3) != listOf("<blk> 0", "<sos/eos> 1", "<unk> 2")) return false
+            if (lines.size != 502 || lines.take(3) != listOf("<blk> 0", "<sos/eos> 1", "<unk> 2")) return false
             val symbols = HashSet<String>()
             return lines.withIndex().all { (id, line) ->
                 val symbol = line.substringBeforeLast(' ', "")
@@ -142,7 +142,7 @@ class OfflineListeningModel(context: Context) {
                     tokens = File(dir, parts[3].name).absolutePath,
                     numThreads = 2,
                     provider = "cpu",
-                    modelType = "zipformer",
+                    modelType = "zipformer2",
                 ),
                 endpointConfig = EndpointConfig(
                     rule1 = EndpointRule(false, 8.0f, 0.0f),
@@ -179,6 +179,7 @@ class OfflineStreamingListener(private val model: OfflineListeningModel) {
 
     @SuppressLint("MissingPermission")
     fun start(
+        continuousIdle: Boolean,
         onReady: () -> Unit,
         onRms: (Float) -> Unit,
         onPartial: (String) -> Unit,
@@ -211,10 +212,10 @@ class OfflineStreamingListener(private val model: OfflineListeningModel) {
                 check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone unavailable" }
                 post(onReady)
                 val buf = ShortArray(800)
-                val start = SystemClock.elapsedRealtime()
+                var start = SystemClock.elapsedRealtime()
                 var partial = ""
                 var lastUi = 0L
-                while (active() && SystemClock.elapsedRealtime() - start < 22000) {
+                while (active()) {
                     val n = mic.read(buf, 0, buf.size, AudioRecord.READ_NON_BLOCKING)
                     check(n >= 0) { "AudioRecord read error $n" }
                     if (n == 0) { Thread.sleep(10); continue }
@@ -233,7 +234,15 @@ class OfflineStreamingListener(private val model: OfflineListeningModel) {
                             post { onPartial(next) }
                         }
                     }
-                    if (decoder.isEndpoint(currentStream)) break
+                    if (decoder.isEndpoint(currentStream) || now - start >= 22000) {
+                        val text = decoder.getResult(currentStream).text.trim()
+                        if (continuousIdle && text.isBlank()) {
+                            // Stay armed through silence instead of cycling Android recognition sessions.
+                            decoder.reset(currentStream)
+                            partial = ""
+                            start = now
+                        } else break
+                    }
                 }
                 if (active()) {
                     // Flush trailing frames so the last word is not lost.
