@@ -133,6 +133,7 @@ private val TextSecondary = Color(0xFFB5C2CE)
 fun VideoCallScreen(
     viewModel: TessViewModel,
     onRequestMicPermissionAndTalk: () -> Unit,
+    onOpenRobotMode: () -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val modelStates by viewModel.modelDownloadStates.collectAsState()
@@ -530,6 +531,7 @@ fun VideoCallScreen(
                 diagnosticMode = diagnosticMode,
                 avatarEnabled = avatarEnabled,
                 ttsStatus = viewModel.ttsStatusSummary(),
+                onOpenRobotMode = onOpenRobotMode,
                 onOpenModelManager = { showModelManagerSheet = true },
                 onOpenVoiceManager = { showVoiceManagerSheet = true },
                 onUnloadLocalModel = { viewModel.unloadLocalModel() },
@@ -938,6 +940,7 @@ private fun SettingsSheet(
     diagnosticMode: String,
     avatarEnabled: Boolean,
     ttsStatus: String,
+    onOpenRobotMode: () -> Unit,
     onOpenModelManager: () -> Unit,
     onOpenVoiceManager: () -> Unit,
     onUnloadLocalModel: () -> Unit,
@@ -983,6 +986,9 @@ private fun SettingsSheet(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Button(onClick = onOpenRobotMode, modifier = Modifier.fillMaxWidth()) {
+            Text("Open Mini Tess · Robot face")
+        }
         Text("AI Backend & Call Settings", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
         Text(
             "Zero mandatory paid APIs. Run Qwen3 directly on-device via llama.cpp, automatically prefer local AI, connect a LAN backend, or use basic offline fallback.",

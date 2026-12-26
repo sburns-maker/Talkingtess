@@ -2,17 +2,29 @@ package com.talkingtess.avatar
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.pm.ActivityInfo
+import android.view.WindowManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.content.ContextCompat
 import com.talkingtess.avatar.ui.VideoCallScreen
+import com.talkingtess.avatar.ui.RobotFaceScreen
 
 class MainActivity : ComponentActivity() {
     private val viewModel: TessViewModel by viewModels()
@@ -37,20 +49,48 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF161E29),
                 )
             ) {
-                VideoCallScreen(
-                    viewModel = viewModel,
-                    onRequestMicPermissionAndTalk = {
-                        val hasMic = ContextCompat.checkSelfPermission(
-                            this,
-                            Manifest.permission.RECORD_AUDIO,
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (hasMic) {
-                            viewModel.toggleListening()
-                        } else {
-                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    },
-                )
+                val prefs = remember { getSharedPreferences("tess_display", MODE_PRIVATE) }
+                var robotMode by remember { mutableStateOf(prefs.getBoolean("robot_mode", false)) }
+                val switchMode: (Boolean) -> Unit = { enabled ->
+                    viewModel.stopAllAudio()
+                    prefs.edit().putBoolean("robot_mode", enabled).apply()
+                    robotMode = enabled
+                }
+                val talk: () -> Unit = {
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        this, Manifest.permission.RECORD_AUDIO,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMic) viewModel.toggleListening()
+                    else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+                SideEffect {
+                    val desired = if (robotMode) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    if (requestedOrientation != desired) requestedOrientation = desired
+                    val bars = WindowCompat.getInsetsController(window, window.decorView)
+                    if (robotMode) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        bars.hide(WindowInsetsCompat.Type.systemBars())
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        bars.show(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+                BackHandler(enabled = robotMode) { switchMode(false) }
+                if (robotMode) {
+                    RobotFaceScreen(
+                        viewModel = viewModel,
+                        onTalk = talk,
+                        onExit = { switchMode(false) },
+                    )
+                } else {
+                    VideoCallScreen(
+                        viewModel = viewModel,
+                        onRequestMicPermissionAndTalk = talk,
+                        onOpenRobotMode = { switchMode(true) },
+                    )
+                }
             }
         }
     }
