@@ -324,6 +324,7 @@ fun PerformanceDiagnosticsSection(
     onUnloadModel: () -> Unit,
     voiceStats: com.talkingtess.avatar.speech.NeuralTtsStats? = null,
     onUnloadVoiceModel: (() -> Unit)? = null,
+    latencySummary: com.talkingtess.avatar.diagnostics.LatencySummary? = null,
 ) {
     HorizontalDivider(color = SheetBorder)
     Text("On-Device Performance Diagnostics", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = SheetTextPrimary)
@@ -383,6 +384,44 @@ fun PerformanceDiagnosticsSection(
                         voiceStats.lastRtf,
                         voiceStats.activeThreads,
                         voiceStats.sampleRate,
+                    )
+                )
+            }
+        }
+        latencySummary?.latest?.let { m ->
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "Latency [%s%s]: E2E %dms · EOS %dms · ASR %dms · Face %dms",
+                    m.tier.label,
+                    if (m.cacheHit) " cache" else "",
+                    m.userSpeechEndToFirstAudioMs,
+                    m.eosDetectionMs,
+                    m.asrCompletionMs,
+                    m.facialReactionMs,
+                )
+            )
+            appendLine(
+                String.format(
+                    Locale.US,
+                    "Pipeline: TTFT %dms · Phrase %dms · TTS %dms · %.1f tok/s",
+                    m.llmTtftMs,
+                    m.firstPhraseReadyMs,
+                    m.ttsSynthesisMs,
+                    m.llmTokensPerSec,
+                )
+            )
+            latencySummary.byTier.values.forEach { ts ->
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "Tier %s (%d): p50=%dms avg=%dms ttft=%dms tts=%dms",
+                        ts.tier.label,
+                        ts.count,
+                        ts.p50FirstAudioMs,
+                        ts.meanFirstAudioMs,
+                        ts.meanTtftMs,
+                        ts.meanTtsSynthMs,
                     )
                 )
             }

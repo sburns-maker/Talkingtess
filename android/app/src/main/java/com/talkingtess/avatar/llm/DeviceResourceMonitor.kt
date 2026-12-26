@@ -133,6 +133,7 @@ class DeviceResourceMonitor(context: Context) {
 class CpuWorkloadCoordinator {
     private val llmGenerating = java.util.concurrent.atomic.AtomicBoolean(false)
     private val ttsSynthesizing = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val robotHeadlessMode = java.util.concurrent.atomic.AtomicBoolean(false)
 
     fun setLlmGenerating(active: Boolean) {
         llmGenerating.set(active)
@@ -142,24 +143,63 @@ class CpuWorkloadCoordinator {
         ttsSynthesizing.set(active)
     }
 
+    fun setRobotHeadlessMode(enabled: Boolean) {
+        robotHeadlessMode.set(enabled)
+    }
+
     fun isLlmGenerating(): Boolean = llmGenerating.get()
     fun isTtsSynthesizing(): Boolean = ttsSynthesizing.get()
+    fun isRobotHeadlessMode(): Boolean = robotHeadlessMode.get()
 
     fun recommendLlmThreads(snapshot: DeviceResourceSnapshot): Int =
-        recommendLlmThreads(
-            cpuCores = snapshot.cpuCores,
-            thermalLevel = snapshot.thermalLevel,
-            lowMemory = snapshot.lowMemory,
-            ttsActive = ttsSynthesizing.get(),
-        )
+        if (robotHeadlessMode.get()) {
+            val tier = com.talkingtess.avatar.hardware.DeviceProfile.detect(
+                totalRamMb = snapshot.totalRamMb,
+                cpuCores = snapshot.cpuCores,
+            )
+            if (ttsSynthesizing.get()) {
+                com.talkingtess.avatar.hardware.DeviceProfile.recommendedRobotConcurrentSplit(tier, snapshot.thermalLevel).first
+            } else {
+                when {
+                    snapshot.thermalLevel >= 4 -> 1
+                    snapshot.thermalLevel >= 3 -> 2
+                    snapshot.thermalLevel >= 2 || snapshot.lowMemory -> minOf(tier.recommendedRobotLlmThreads, 3)
+                    else -> tier.recommendedRobotLlmThreads
+                }.coerceIn(1, 5)
+            }
+        } else {
+            recommendLlmThreads(
+                cpuCores = snapshot.cpuCores,
+                thermalLevel = snapshot.thermalLevel,
+                lowMemory = snapshot.lowMemory,
+                ttsActive = ttsSynthesizing.get(),
+            )
+        }
 
     fun recommendTtsThreads(snapshot: DeviceResourceSnapshot): Int =
-        recommendTtsThreads(
-            cpuCores = snapshot.cpuCores,
-            thermalLevel = snapshot.thermalLevel,
-            lowMemory = snapshot.lowMemory,
-            llmActive = llmGenerating.get(),
-        )
+        if (robotHeadlessMode.get()) {
+            val tier = com.talkingtess.avatar.hardware.DeviceProfile.detect(
+                totalRamMb = snapshot.totalRamMb,
+                cpuCores = snapshot.cpuCores,
+            )
+            if (llmGenerating.get()) {
+                com.talkingtess.avatar.hardware.DeviceProfile.recommendedRobotConcurrentSplit(tier, snapshot.thermalLevel).second
+            } else {
+                when {
+                    snapshot.thermalLevel >= 3 -> 1
+                    snapshot.thermalLevel >= 2 || snapshot.lowMemory -> 2
+                    snapshot.cpuCores >= 8 -> 3
+                    else -> 2
+                }.coerceIn(1, 3)
+            }
+        } else {
+            recommendTtsThreads(
+                cpuCores = snapshot.cpuCores,
+                thermalLevel = snapshot.thermalLevel,
+                lowMemory = snapshot.lowMemory,
+                llmActive = llmGenerating.get(),
+            )
+        }
 
     companion object {
         fun recommendLlmThreads(

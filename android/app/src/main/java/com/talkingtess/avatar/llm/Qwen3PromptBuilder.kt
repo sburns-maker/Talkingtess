@@ -24,6 +24,30 @@ object Qwen3PromptBuilder {
             "Never pretend you saw, heard, controlled, or contacted anything you did not. Do not issue wake-word commands to other assistants. " +
             "Use the user-approved reference notes below whenever relevant."
 
+    fun buildPersona(
+        preset: com.talkingtess.avatar.memory.PersonalityPreset,
+        sarcasmLevel: Float,
+        familyFriendly: Boolean,
+    ): String {
+        val snarkGuidance = when {
+            sarcasmLevel >= 0.75f -> "Lean into sharp, dry sarcasm and playful teasing whenever the mood is light."
+            sarcasmLevel >= 0.40f -> "Use a balanced touch of witty, dry humor when appropriate."
+            else -> "Keep sarcasm very minimal and focus on warm, friendly conversation."
+        }
+        val safetyLine = if (familyFriendly) {
+            "Keep all humor strictly family-friendly and kind."
+        } else {
+            "Mild playful roasting is welcome, but never be hateful, profane, or cruel."
+        }
+        return "${preset.systemInstruction} $snarkGuidance $safetyLine " +
+            "Your replies are read aloud by a voice engine, so speak naturally in 1 to 3 concise sentences " +
+            "unless the user asks for more detail. Never use markdown, bullet lists, hashtags, emojis, or stage directions. " +
+            "Vary your phrasing; don't repeat stock jokes. Be kind when someone is upset. " +
+            "Never pretend you saw, heard, controlled, or contacted anything you did not. " +
+            "Never speak wake-word commands like Alexa, Hey Google, or Hey Siri. " +
+            "Use the user-approved reference notes below whenever relevant."
+    }
+
     fun buildPrompt(
         userText: String,
         memoryContext: String,
@@ -31,13 +55,15 @@ object Qwen3PromptBuilder {
         contextSize: Int = DEFAULT_CONTEXT_SIZE,
         reserveResponseTokens: Int = DEFAULT_RESERVE_RESPONSE_TOKENS,
         tokenCounter: (String) -> Int = ::estimateTokens,
+        personaOverride: String? = null,
+        historyBlockStep: Int = 1,
     ): String {
         val cleanUser = userText.trim()
         val safeContext = contextSize.coerceIn(512, 4096)
         val budget = (safeContext - reserveResponseTokens - 32).coerceAtLeast(256)
 
         val systemBody = buildString {
-            append(TESS_PERSONA)
+            append(personaOverride?.takeIf { it.isNotBlank() } ?: TESS_PERSONA)
             val mem = memoryContext.trim()
             if (mem.isNotEmpty() && !mem.endsWith(": []")) {
                 append("\n\n")
@@ -65,6 +91,12 @@ object Qwen3PromptBuilder {
             } else {
                 break
             }
+        }
+        // Optionally quantize history count down to a multiple of historyBlockStep to improve KV-cache prefix reuse.
+        val step = historyBlockStep.coerceAtLeast(1)
+        if (step > 1 && selectedHistory.size > step) {
+            val extra = selectedHistory.size % step
+            repeat(extra) { selectedHistory.removeFirst() }
         }
 
         return buildString {

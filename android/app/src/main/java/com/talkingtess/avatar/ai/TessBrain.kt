@@ -1,14 +1,21 @@
 package com.talkingtess.avatar.ai
 
 import com.talkingtess.avatar.animation.Emotion
+import com.talkingtess.avatar.diagnostics.LatencyTracker
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.llm.LocalLlmEngine
+import com.talkingtess.avatar.llm.Qwen3PromptBuilder
 import com.talkingtess.avatar.llm.SentenceChunker
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryRepository
+import com.talkingtess.avatar.security.CredentialStore
+import com.talkingtess.avatar.security.InMemoryCredentialStore
+import com.talkingtess.avatar.speech.AssistantWakeWordSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -16,6 +23,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -70,6 +78,9 @@ class TessBrain(
     private val unreachableCooldownMs: Long = 45_000L,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val localLlm: LocalLlmEngine? = null,
+    private val credentialStore: CredentialStore = InMemoryCredentialStore(),
+    private val usageTracker: CloudUsageTracker = CloudUsageTracker(),
+    private val latencyTracker: LatencyTracker? = null,
 ) {
     companion object {
         private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -117,73 +128,207 @@ class TessBrain(
         settings: CompanionSettings,
         onVisibleTextUpdate: (String) -> Unit,
         onSentenceReady: (String) -> Unit,
+        maxTokensOverride: Int? = null,
+        historyLimitOverride: Int? = null,
+        eagerFirstClause: Boolean = false,
+        turnId: Long = 0L,
     ): TessReply = withContext(Dispatchers.IO) {
         val clean = userText.trim()
         require(clean.isNotEmpty()) { "Message cannot be empty" }
         val savedNote = tryExtractNote(clean)
+        val persona = Qwen3PromptBuilder.buildPersona(
+            preset = settings.personalityPreset,
+            sarcasmLevel = settings.sarcasmLevel,
+            familyFriendly = settings.familyFriendly,
+        )
+        val maxTok = (maxTokensOverride ?: 220).coerceIn(64, 512)
+        val histLimit = (historyLimitOverride ?: 18).coerceIn(4, 30)
 
-        val (replyText, source) = when (settings.backendMode) {
+        val (rawReplyText, source) = when (settings.backendMode) {
             BackendMode.ON_DEVICE_LOCAL -> {
                 val engine = localLlm
                     ?: error("On-device AI engine is unavailable on this device.")
                 if (!engine.isModelReady(settings.selectedModelId)) {
                     error("Selected local model isn't downloaded yet. Open Settings → Model Manager to download Qwen3.")
                 }
-                val text = streamFromLocalEngine(engine, clean, savedNote, settings, onVisibleTextUpdate, onSentenceReady)
+                val text = streamFromLocalEngine(
+                    engine, clean, savedNote, settings, persona, maxTok, histLimit,
+                    eagerFirstClause, turnId, onVisibleTextUpdate, onSentenceReady,
+                )
                 text to engine.getActiveModelLabel(settings.selectedModelId)
             }
             BackendMode.OFFLINE_ONLY -> {
                 val text = composeOfflineReply(clean, savedNote)
                 onVisibleTextUpdate(text)
-                onSentenceReady(text)
+                if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                onSentenceReady(AssistantWakeWordSanitizer.sanitize(text))
                 text to "Offline"
             }
+            BackendMode.CLOUD_ACCELERATED -> {
+                when (val decision = usageTracker.checkBudget(settings.cloudMonthlyLimitUsd)) {
+                    is BudgetDecision.LimitReached -> {
+                        TessDiagnostics.record(
+                            "CLOUD-BUDGET",
+                            "Monthly cap reached ($${"%.4f".format(decision.spentUsd)} / $${"%.2f".format(decision.limitUsd)}); falling back locally",
+                        )
+                        fallbackLocalOrOffline(
+                            clean, savedNote, settings, persona, maxTok, histLimit,
+                            eagerFirstClause, turnId, onVisibleTextUpdate, onSentenceReady,
+                            fallbackTag = "Budget Cap",
+                        )
+                    }
+                    BudgetDecision.Allowed -> {
+                        val apiKey = credentialStore.getCloudApiKey()
+                        val cloudUrl = cleanUrl(settings.cloudBaseUrl)
+                        if (cloudUrl.isEmpty() || (cloudUrl.contains("openai.com") && apiKey.isBlank())) {
+                            TessDiagnostics.record("CLOUD-WARN", "Cloud endpoint/key not configured; falling back locally")
+                            fallbackLocalOrOffline(
+                                clean, savedNote, settings, persona, maxTok, histLimit,
+                                eagerFirstClause, turnId, onVisibleTextUpdate, onSentenceReady,
+                                fallbackTag = "Offline",
+                            )
+                        } else {
+                            try {
+                                if (turnId > 0L) latencyTracker?.markLlmRequestStart(turnId)
+                                val text = streamCloudOrOpenAi(
+                                    baseUrl = cloudUrl,
+                                    modelName = settings.cloudModelName.ifBlank { "gpt-4o-mini" },
+                                    userText = clean,
+                                    persona = persona,
+                                    maxTokens = maxTok,
+                                    historyLimit = histLimit,
+                                    eagerFirstClause = eagerFirstClause,
+                                    authHeader = if (apiKey.isNotBlank()) "Authorization" to "Bearer $apiKey" else null,
+                                    recordCloudUsage = true,
+                                    settings = settings,
+                                    turnId = turnId,
+                                    onVisibleTextUpdate = onVisibleTextUpdate,
+                                    onSentenceReady = onSentenceReady,
+                                )
+                                text to "Cloud (${settings.cloudModelName})"
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (t: Throwable) {
+                                TessDiagnostics.record("CLOUD-WARN", "Cloud request failed (${t.message}); falling back locally")
+                                fallbackLocalOrOffline(
+                                    clean, savedNote, settings, persona, maxTok, histLimit,
+                                    eagerFirstClause, turnId, onVisibleTextUpdate, onSentenceReady,
+                                    fallbackTag = "Offline Fallback",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             BackendMode.TALKINGTESS_GATEWAY -> {
+                if (turnId > 0L) latencyTracker?.markLlmRequestStart(turnId)
                 val text = postGatewayChat(clean, settings, httpClient)
+                if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
                 onVisibleTextUpdate(text)
-                onSentenceReady(text)
+                onSentenceReady(AssistantWakeWordSanitizer.sanitize(text))
                 text to "TalkingTess Gateway"
             }
             BackendMode.OLLAMA_DIRECT -> {
-                val text = postOllamaChat(clean, settings, httpClient)
-                onVisibleTextUpdate(text)
-                onSentenceReady(text)
+                if (turnId > 0L) latencyTracker?.markLlmRequestStart(turnId)
+                val base = cleanUrl(settings.serverUrl)
+                val text = streamOllamaChat(
+                    baseUrl = base,
+                    userText = clean,
+                    persona = persona,
+                    maxTokens = maxTok,
+                    historyLimit = histLimit,
+                    eagerFirstClause = eagerFirstClause,
+                    settings = settings,
+                    client = httpClient,
+                    turnId = turnId,
+                    onVisibleTextUpdate = onVisibleTextUpdate,
+                    onSentenceReady = onSentenceReady,
+                )
                 text to "Ollama (${settings.modelName})"
             }
             BackendMode.OPENAI_COMPATIBLE -> {
-                val text = postOpenAiChat(clean, settings, httpClient)
-                onVisibleTextUpdate(text)
-                onSentenceReady(text)
+                if (turnId > 0L) latencyTracker?.markLlmRequestStart(turnId)
+                val base = cleanUrl(settings.serverUrl)
+                val auth = if (settings.authHeaderName.isNotBlank() && settings.authHeaderValue.isNotBlank()) {
+                    settings.authHeaderName.trim() to settings.authHeaderValue.trim()
+                } else {
+                    null
+                }
+                val text = streamCloudOrOpenAi(
+                    baseUrl = base,
+                    modelName = settings.modelName.ifBlank { "local-model" },
+                    userText = clean,
+                    persona = persona,
+                    maxTokens = maxTok,
+                    historyLimit = histLimit,
+                    eagerFirstClause = eagerFirstClause,
+                    authHeader = auth,
+                    recordCloudUsage = false,
+                    settings = settings,
+                    turnId = turnId,
+                    onVisibleTextUpdate = onVisibleTextUpdate,
+                    onSentenceReady = onSentenceReady,
+                )
                 text to "Self-Hosted (${settings.modelName})"
             }
             BackendMode.AUTO_SMART -> {
-                val engine = localLlm
-                if (engine != null && engine.isModelReady(settings.selectedModelId)) {
-                    try {
-                        val text = streamFromLocalEngine(engine, clean, savedNote, settings, onVisibleTextUpdate, onSentenceReady)
-                        text to engine.getActiveModelLabel(settings.selectedModelId)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        TessDiagnostics.record("LLM-WARN", "Auto local inference failed (${t.message}); falling back")
-                        val remote = tryRemoteAuto(clean, settings)
-                        val pair = remote ?: (composeOfflineReply(clean, savedNote) to "Offline")
-                        onVisibleTextUpdate(pair.first)
-                        onSentenceReady(pair.first)
-                        pair
-                    }
-                } else {
-                    val pair = tryRemoteAuto(clean, settings) ?: (composeOfflineReply(clean, savedNote) to "Offline")
-                    onVisibleTextUpdate(pair.first)
-                    onSentenceReady(pair.first)
-                    pair
-                }
+                fallbackLocalOrOffline(
+                    clean, savedNote, settings, persona, maxTok, histLimit,
+                    eagerFirstClause, turnId, onVisibleTextUpdate, onSentenceReady,
+                    fallbackTag = "Offline",
+                    tryRemoteIfNoLocal = true,
+                )
             }
         }
 
+        val replyText = AssistantWakeWordSanitizer.sanitize(rawReplyText).ifBlank { rawReplyText }
         memory.appendTurn(clean, replyText)
         val emo = EmotionClassifier.inferEmotion(replyText)
         TessReply(replyText, emo, source, emo == Emotion.LAUGHING)
+    }
+
+    private suspend fun fallbackLocalOrOffline(
+        clean: String,
+        savedNote: String?,
+        settings: CompanionSettings,
+        persona: String,
+        maxTok: Int,
+        histLimit: Int,
+        eagerFirstClause: Boolean,
+        turnId: Long,
+        onVisibleTextUpdate: (String) -> Unit,
+        onSentenceReady: (String) -> Unit,
+        fallbackTag: String,
+        tryRemoteIfNoLocal: Boolean = false,
+    ): Pair<String, String> {
+        val engine = localLlm
+        if (engine != null && engine.isModelReady(settings.selectedModelId)) {
+            try {
+                val text = streamFromLocalEngine(
+                    engine, clean, savedNote, settings, persona, maxTok, histLimit,
+                    eagerFirstClause, turnId, onVisibleTextUpdate, onSentenceReady,
+                )
+                return text to engine.getActiveModelLabel(settings.selectedModelId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                TessDiagnostics.record("LLM-WARN", "Local inference failed (${t.message}); falling back")
+            }
+        }
+        if (tryRemoteIfNoLocal) {
+            val remote = tryRemoteAuto(clean, settings)
+            if (remote != null) {
+                if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                onVisibleTextUpdate(remote.first)
+                onSentenceReady(AssistantWakeWordSanitizer.sanitize(remote.first))
+                return remote
+            }
+        }
+        val offline = composeOfflineReply(clean, savedNote)
+        if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+        onVisibleTextUpdate(offline)
+        onSentenceReady(AssistantWakeWordSanitizer.sanitize(offline))
+        return offline to fallbackTag
     }
 
     private suspend fun streamFromLocalEngine(
@@ -191,33 +336,55 @@ class TessBrain(
         cleanUserText: String,
         savedNote: String?,
         settings: CompanionSettings,
+        persona: String,
+        maxTokens: Int,
+        historyLimit: Int,
+        eagerFirstClause: Boolean,
+        turnId: Long,
         onVisibleTextUpdate: (String) -> Unit,
         onSentenceReady: (String) -> Unit,
     ): String {
         val visibleAcc = StringBuilder()
-        val chunker = SentenceChunker()
-        val historySnapshot = memory.recentHistory(24)
+        val chunker = SentenceChunker(eagerFirstClause = eagerFirstClause)
+        val historySnapshot = memory.recentHistory(historyLimit)
         val promptUser = if (savedNote != null) {
             "$cleanUserText\n(System note: this note was just saved to the user's local memory notes.)"
         } else {
             cleanUserText
         }
-        val generated = engine.generateStream(
+        if (turnId > 0L) latencyTracker?.markLlmRequestStart(turnId)
+        var gotFirst = false
+        val generated = engine.generateStreamWithOptions(
             modelId = settings.selectedModelId,
             contextSize = settings.contextSize,
             userText = promptUser,
             memoryContext = memory.formatMemoryContext(),
             history = historySnapshot,
+            maxTokens = maxTokens,
+            personaOverride = persona,
+            historyBlockStep = 4,
             onVisibleToken = { token ->
+                if (!gotFirst && token.isNotEmpty()) {
+                    gotFirst = true
+                    if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                }
                 visibleAcc.append(token)
                 onVisibleTextUpdate(visibleAcc.toString())
                 for (sentence in chunker.consume(token)) {
-                    onSentenceReady(sentence)
+                    val safe = AssistantWakeWordSanitizer.sanitize(sentence)
+                    if (safe.isNotEmpty()) onSentenceReady(safe)
                 }
             },
         )
         chunker.flushRemainder()?.let { lastSentence ->
-            onSentenceReady(lastSentence)
+            val safe = AssistantWakeWordSanitizer.sanitize(lastSentence)
+            if (safe.isNotEmpty()) onSentenceReady(safe)
+        }
+        if (turnId > 0L) {
+            val s = engine.stats.value
+            if (s.tokensPerSec > 0.0) {
+                latencyTracker?.recordLlmSpeed(turnId, s.tokensPerSec, engine.getActiveModelLabel(settings.selectedModelId))
+            }
         }
         val finalText = generated.ifBlank { visibleAcc.toString().trim() }
         if (finalText.isEmpty()) {
@@ -383,6 +550,220 @@ class TessBrain(
         }
     }
 
+    private suspend fun streamOllamaChat(
+        baseUrl: String,
+        userText: String,
+        persona: String,
+        maxTokens: Int,
+        historyLimit: Int,
+        eagerFirstClause: Boolean,
+        settings: CompanionSettings,
+        client: OkHttpClient,
+        turnId: Long,
+        onVisibleTextUpdate: (String) -> Unit,
+        onSentenceReady: (String) -> Unit,
+    ): String {
+        val messages = buildMessages(userText, persona, historyLimit)
+        val payload = JSONObject()
+            .put("model", settings.modelName.ifBlank { "qwen2.5:7b" })
+            .put("stream", true)
+            .put("messages", messages)
+            .put("options", JSONObject().put("num_predict", maxTokens))
+            .toString()
+        val req = withAuth(
+            Request.Builder().url("$baseUrl/api/chat").post(payload.toRequestBody(JSON_TYPE)),
+            settings,
+        ).build()
+        val ctx = currentCoroutineContext()
+        val visibleAcc = StringBuilder()
+        val chunker = SentenceChunker(eagerFirstClause = eagerFirstClause)
+        var gotFirst = false
+        val tStartMs = System.nanoTime() / 1_000_000L
+        var tokenCount = 0
+
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Ollama HTTP ${resp.code}")
+            val body = resp.body ?: error("Empty Ollama response")
+            val reader = BufferedReader(body.charStream())
+            val firstLine = reader.readLine()?.trim().orEmpty()
+            if (firstLine.isEmpty()) error("Empty reply")
+            val firstJson = JSONObject(firstLine)
+            val content0 = firstJson.optJSONObject("message")?.optString("content", "").orEmpty()
+            if (content0.isNotEmpty()) {
+                gotFirst = true
+                tokenCount++
+                if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                visibleAcc.append(content0)
+                onVisibleTextUpdate(visibleAcc.toString())
+                for (s in chunker.consume(content0)) {
+                    val safe = AssistantWakeWordSanitizer.sanitize(s)
+                    if (safe.isNotEmpty()) onSentenceReady(safe)
+                }
+            }
+            if (!firstJson.optBoolean("done", false)) {
+                while (ctx.isActive) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+                    val chunk = obj.optJSONObject("message")?.optString("content", "").orEmpty()
+                    if (chunk.isNotEmpty()) {
+                        if (!gotFirst) {
+                            gotFirst = true
+                            if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                        }
+                        tokenCount++
+                        visibleAcc.append(chunk)
+                        onVisibleTextUpdate(visibleAcc.toString())
+                        for (s in chunker.consume(chunk)) {
+                            val safe = AssistantWakeWordSanitizer.sanitize(s)
+                            if (safe.isNotEmpty()) onSentenceReady(safe)
+                        }
+                    }
+                    if (obj.optBoolean("done", false)) break
+                }
+            }
+        }
+        chunker.flushRemainder()?.let {
+            val safe = AssistantWakeWordSanitizer.sanitize(it)
+            if (safe.isNotEmpty()) onSentenceReady(safe)
+        }
+        val elapsedSec = ((System.nanoTime() / 1_000_000L) - tStartMs).coerceAtLeast(1L) / 1000.0
+        if (turnId > 0L && tokenCount > 0) {
+            latencyTracker?.recordLlmSpeed(turnId, tokenCount / elapsedSec, "Ollama (${settings.modelName})")
+        }
+        val finalText = visibleAcc.toString().trim()
+        if (finalText.isEmpty()) error("Empty reply")
+        return finalText
+    }
+
+    private suspend fun streamCloudOrOpenAi(
+        baseUrl: String,
+        modelName: String,
+        userText: String,
+        persona: String,
+        maxTokens: Int,
+        historyLimit: Int,
+        eagerFirstClause: Boolean,
+        authHeader: Pair<String, String>?,
+        recordCloudUsage: Boolean,
+        settings: CompanionSettings,
+        turnId: Long,
+        onVisibleTextUpdate: (String) -> Unit,
+        onSentenceReady: (String) -> Unit,
+    ): String {
+        val messages = buildMessages(userText, persona, historyLimit)
+        val payloadObj = JSONObject()
+            .put("model", modelName)
+            .put("messages", messages)
+            .put("max_tokens", maxTokens)
+            .put("stream", true)
+        if (recordCloudUsage) {
+            payloadObj.put("stream_options", JSONObject().put("include_usage", true))
+        }
+        val url = if (baseUrl.endsWith("/v1")) "$baseUrl/chat/completions" else "$baseUrl/v1/chat/completions"
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "text/event-stream, application/json")
+            .post(payloadObj.toString().toRequestBody(JSON_TYPE))
+        if (authHeader != null && authHeader.first.isNotBlank() && authHeader.second.isNotBlank()) {
+            reqBuilder.header(authHeader.first, authHeader.second)
+        }
+        val ctx = currentCoroutineContext()
+        val visibleAcc = StringBuilder()
+        val chunker = SentenceChunker(eagerFirstClause = eagerFirstClause)
+        var gotFirst = false
+        var usagePromptTok = 0
+        var usageCompTok = 0
+        var deltaChunks = 0
+        val tStartMs = System.nanoTime() / 1_000_000L
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("Server HTTP ${resp.code}")
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            val body = resp.body ?: error("Empty response body")
+            if (contentType.contains("text/event-stream")) {
+                val reader = BufferedReader(body.charStream())
+                while (ctx.isActive) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (!trimmed.startsWith("data:")) continue
+                    val data = trimmed.removePrefix("data:").trim()
+                    if (data == "[DONE]") break
+                    if (data.isEmpty()) continue
+                    val json = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                    json.optJSONObject("usage")?.let { u ->
+                        usagePromptTok = maxOf(usagePromptTok, u.optInt("prompt_tokens", 0))
+                        usageCompTok = maxOf(usageCompTok, u.optInt("completion_tokens", 0))
+                    }
+                    val choices = json.optJSONArray("choices") ?: continue
+                    if (choices.length() == 0) continue
+                    val delta = choices.getJSONObject(0).optJSONObject("delta") ?: continue
+                    val content = delta.optString("content", "")
+                    if (content.isNotEmpty()) {
+                        if (!gotFirst) {
+                            gotFirst = true
+                            if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                        }
+                        deltaChunks++
+                        visibleAcc.append(content)
+                        onVisibleTextUpdate(visibleAcc.toString())
+                        for (s in chunker.consume(content)) {
+                            val safe = AssistantWakeWordSanitizer.sanitize(s)
+                            if (safe.isNotEmpty()) onSentenceReady(safe)
+                        }
+                    }
+                }
+            } else {
+                // Graceful fallback when an OpenAI-compatible host responds with plain JSON instead of SSE
+                val raw = body.string()
+                val json = JSONObject(raw)
+                json.optJSONObject("usage")?.let { u ->
+                    usagePromptTok = u.optInt("prompt_tokens", 0)
+                    usageCompTok = u.optInt("completion_tokens", 0)
+                }
+                val content = json.getJSONArray("choices")
+                    .getJSONObject(0)
+                    .getJSONObject("message")
+                    .getString("content")
+                    .trim()
+                if (content.isNotEmpty()) {
+                    gotFirst = true
+                    if (turnId > 0L) latencyTracker?.markFirstVisibleToken(turnId)
+                    visibleAcc.append(content)
+                    onVisibleTextUpdate(content)
+                    for (s in chunker.consume(content)) {
+                        val safe = AssistantWakeWordSanitizer.sanitize(s)
+                        if (safe.isNotEmpty()) onSentenceReady(safe)
+                    }
+                }
+            }
+        }
+
+        chunker.flushRemainder()?.let {
+            val safe = AssistantWakeWordSanitizer.sanitize(it)
+            if (safe.isNotEmpty()) onSentenceReady(safe)
+        }
+        val finalText = visibleAcc.toString().trim()
+        if (finalText.isEmpty()) error("Empty reply")
+        val estPromptTok = if (usagePromptTok > 0) usagePromptTok else Qwen3PromptBuilder.estimateTokens(messages.toString())
+        val estCompTok = if (usageCompTok > 0) usageCompTok else Qwen3PromptBuilder.estimateTokens(finalText)
+        if (recordCloudUsage) {
+            usageTracker.recordUsage(
+                promptTokens = estPromptTok,
+                completionTokens = estCompTok,
+                inputRatePer1MUsd = settings.cloudInputCostPer1MUsd,
+                outputRatePer1MUsd = settings.cloudOutputCostPer1MUsd,
+            )
+        }
+        val elapsedSec = ((System.nanoTime() / 1_000_000L) - tStartMs).coerceAtLeast(1L) / 1000.0
+        val speedToks = maxOf(deltaChunks, estCompTok) / elapsedSec
+        if (turnId > 0L && speedToks > 0.0) {
+            latencyTracker?.recordLlmSpeed(turnId, speedToks, if (recordCloudUsage) "Cloud ($modelName)" else "Self-Hosted ($modelName)")
+        }
+        return finalText
+    }
+
     private fun postOllamaChat(userText: String, settings: CompanionSettings, client: OkHttpClient): String {
         val base = cleanUrl(settings.serverUrl)
         val payload = JSONObject()
@@ -429,10 +810,14 @@ class TessBrain(
         }
     }
 
-    private fun buildMessages(userText: String): JSONArray {
+    private fun buildMessages(
+        userText: String,
+        persona: String = PERSONA,
+        historyLimit: Int = 18,
+    ): JSONArray {
         val arr = JSONArray()
-        arr.put(JSONObject().put("role", "system").put("content", "$PERSONA ${memory.formatMemoryContext()}"))
-        for (msg in memory.recentHistory(18)) {
+        arr.put(JSONObject().put("role", "system").put("content", "$persona ${memory.formatMemoryContext()}"))
+        for (msg in memory.recentHistory(historyLimit)) {
             arr.put(JSONObject().put("role", msg.role).put("content", msg.content))
         }
         arr.put(JSONObject().put("role", "user").put("content", userText))

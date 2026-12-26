@@ -68,10 +68,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -102,8 +104,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.talkingtess.avatar.CallUiState
 import com.talkingtess.avatar.R
 import com.talkingtess.avatar.TessViewModel
+import com.talkingtess.avatar.ai.CloudUsageSnapshot
 import com.talkingtess.avatar.animation.ConversationPhase
 import com.talkingtess.avatar.animation.Emotion
+import com.talkingtess.avatar.diagnostics.LatencySummary
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.llm.LlmPerformanceStats
 import com.talkingtess.avatar.llm.LocalModelCatalog
@@ -112,13 +116,16 @@ import com.talkingtess.avatar.llm.ModelDownloadStatus
 import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.GraphicsQuality
+import com.talkingtess.avatar.memory.PersonalityPreset
 import com.talkingtess.avatar.renderer.AvatarSessionGuard
 import com.talkingtess.avatar.renderer.TessFilamentRenderer
 import com.talkingtess.avatar.speech.KokoroVoiceCatalog
 import com.talkingtess.avatar.speech.NeuralTtsStats
+import com.talkingtess.avatar.speech.ReflexCacheProgress
 import com.talkingtess.avatar.speech.VoiceDownloadState
 import com.talkingtess.avatar.speech.VoiceDownloadStatus
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val GlassDark = Color(0xA6101720)
 private val GlassBorder = Color(0x38FFFFFF)
@@ -140,6 +147,9 @@ fun VideoCallScreen(
     val llmStats by viewModel.llmStats.collectAsState()
     val voiceStates by viewModel.voiceDownloadStates.collectAsState()
     val voiceStats by viewModel.neuralTtsStats.collectAsState()
+    val latencySummary by viewModel.latencySummary.collectAsState()
+    val reflexProgress by viewModel.reflexCacheProgress.collectAsState()
+    val cloudUsage by viewModel.cloudUsage.collectAsState()
     val context = LocalContext.current
 
     var showTextComposer by remember { mutableStateOf(false) }
@@ -527,6 +537,12 @@ fun VideoCallScreen(
                 llmStats = llmStats,
                 voiceStates = voiceStates,
                 voiceStats = voiceStats,
+                latencySummary = latencySummary,
+                reflexProgress = reflexProgress,
+                cloudUsage = cloudUsage,
+                deviceProfileLabel = viewModel.deviceProfile.displayName,
+                deviceModelHint = viewModel.deviceProfile.recommendedModelHint,
+                actuatorStatus = viewModel.headActuator.statusText,
                 deviceSnapshot = viewModel.deviceSnapshot(),
                 diagnosticMode = diagnosticMode,
                 avatarEnabled = avatarEnabled,
@@ -536,6 +552,11 @@ fun VideoCallScreen(
                 onOpenVoiceManager = { showVoiceManagerSheet = true },
                 onUnloadLocalModel = { viewModel.unloadLocalModel() },
                 onUnloadVoiceModel = { viewModel.unloadVoiceModel() },
+                onWarmReflexCache = { viewModel.warmReflexCacheNow() },
+                onSaveCloudApiKey = { viewModel.saveCloudApiKey(it) },
+                onClearCloudApiKey = { viewModel.clearCloudApiKey() },
+                onResetCloudUsage = { viewModel.resetCloudUsage() },
+                onTestActuatorCenter = { viewModel.testActuatorCenter() },
                 onSelectDiagnosticMode = { diagnosticMode = it },
                 onSaveSettings = { viewModel.updateSettings(it) },
                 onTestConnection = { viewModel.testBackendConnection() },
@@ -936,6 +957,12 @@ private fun SettingsSheet(
     llmStats: LlmPerformanceStats,
     voiceStates: Map<String, VoiceDownloadState>,
     voiceStats: NeuralTtsStats,
+    latencySummary: LatencySummary,
+    reflexProgress: ReflexCacheProgress,
+    cloudUsage: CloudUsageSnapshot,
+    deviceProfileLabel: String,
+    deviceModelHint: String,
+    actuatorStatus: String,
     deviceSnapshot: com.talkingtess.avatar.llm.DeviceResourceSnapshot,
     diagnosticMode: String,
     avatarEnabled: Boolean,
@@ -945,12 +972,21 @@ private fun SettingsSheet(
     onOpenVoiceManager: () -> Unit,
     onUnloadLocalModel: () -> Unit,
     onUnloadVoiceModel: () -> Unit,
+    onWarmReflexCache: () -> Unit,
+    onSaveCloudApiKey: (String) -> Unit,
+    onClearCloudApiKey: () -> Unit,
+    onResetCloudUsage: () -> Unit,
+    onTestActuatorCenter: () -> Unit,
     onSelectDiagnosticMode: (String) -> Unit,
     onSaveSettings: (CompanionSettings) -> Unit,
     onTestConnection: () -> Unit,
     onTestVoice: () -> Unit,
 ) {
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
+    var cloudKeyDraft by remember { mutableStateOf("") }
+    var cloudLimitDraft by remember(state.settings.cloudMonthlyLimitUsd) {
+        mutableStateOf(String.format(Locale.US, "%.2f", state.settings.cloudMonthlyLimitUsd))
+    }
     val diagLogs by TessDiagnostics.logFlow.collectAsState()
     var copiedNotice by remember { mutableStateOf(false) }
 
@@ -1072,8 +1108,90 @@ private fun SettingsSheet(
             }
         }
 
+        val showCloudFields = draft.backendMode == BackendMode.CLOUD_ACCELERATED
+        if (showCloudFields) {
+            Surface(
+                color = Color(0xFF1F2A38),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, AccentTeal.copy(alpha = 0.4f), RoundedCornerShape(14.dp)),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Cloud Acceleration (Optional · Streaming)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text(
+                        "Encrypted API key in Android Keystore. Offline & local AI remain fully functional. Camera images are never uploaded.",
+                        fontSize = 11.sp,
+                        color = TextSecondary,
+                    )
+                    OutlinedTextField(
+                        value = draft.cloudBaseUrl,
+                        onValueChange = { draft = draft.copy(cloudBaseUrl = it) },
+                        label = { Text("Endpoint URL (OpenAI-compatible)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = draft.cloudModelName,
+                        onValueChange = { draft = draft.copy(cloudModelName = it) },
+                        label = { Text("Model name (e.g. gpt-4o-mini)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = cloudKeyDraft,
+                        onValueChange = { cloudKeyDraft = it },
+                        label = { Text("API Key (${state.cloudKeyMasked})") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = {
+                                if (cloudKeyDraft.isNotBlank()) {
+                                    onSaveCloudApiKey(cloudKeyDraft)
+                                    cloudKeyDraft = ""
+                                }
+                                val limit = cloudLimitDraft.toFloatOrNull() ?: draft.cloudMonthlyLimitUsd
+                                draft = draft.copy(cloudMonthlyLimitUsd = limit.coerceIn(0f, 500f))
+                                onSaveSettings(draft)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF0E1D21)),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Save Cloud")
+                        }
+                        OutlinedButton(onClick = onClearCloudApiKey) {
+                            Text("Clear Key", color = AccentRose)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = cloudLimitDraft,
+                        onValueChange = { cloudLimitDraft = it },
+                        label = { Text("Monthly spending limit (USD, 0 = unlimited)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "Usage: ${cloudUsage.summaryLine(draft.cloudMonthlyLimitUsd)}",
+                        fontSize = 11.sp,
+                        color = AccentAmber,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    OutlinedButton(onClick = onResetCloudUsage, modifier = Modifier.fillMaxWidth()) {
+                        Text("Reset Monthly Usage Counter", color = TextPrimary, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
         val showLanFields = draft.backendMode != BackendMode.OFFLINE_ONLY &&
-            draft.backendMode != BackendMode.ON_DEVICE_LOCAL
+            draft.backendMode != BackendMode.ON_DEVICE_LOCAL &&
+            draft.backendMode != BackendMode.CLOUD_ACCELERATED
         if (showLanFields) {
             OutlinedTextField(
                 value = draft.serverUrl,
@@ -1117,12 +1235,102 @@ private fun SettingsSheet(
             }
         }
 
+        HorizontalDivider(color = GlassBorder)
+        Text("Personality & Reflex Behavior", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            PersonalityPreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = draft.personalityPreset == preset,
+                    onClick = {
+                        draft = draft.copy(personalityPreset = preset)
+                        onSaveSettings(draft)
+                    },
+                    label = { Text(preset.label, fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = AccentTeal.copy(alpha = 0.25f),
+                        selectedLabelColor = AccentTeal,
+                        labelColor = TextPrimary,
+                    ),
+                )
+            }
+        }
+        Text("Sarcasm: ${(draft.sarcasmLevel * 100f).roundToInt()}%", fontSize = 12.sp, color = TextSecondary)
+        Slider(
+            value = draft.sarcasmLevel,
+            onValueChange = { draft = draft.copy(sarcasmLevel = it) },
+            onValueChangeFinished = { onSaveSettings(draft) },
+            valueRange = 0f..1f,
+        )
+        Text("Spontaneity: ${(draft.spontaneityLevel * 100f).roundToInt()}%", fontSize = 12.sp, color = TextSecondary)
+        Slider(
+            value = draft.spontaneityLevel,
+            onValueChange = { draft = draft.copy(spontaneityLevel = it) },
+            onValueChangeFinished = { onSaveSettings(draft) },
+            valueRange = 0f..1f,
+        )
+        SettingSwitchRow("Family-friendly personality", draft.familyFriendly) {
+            draft = draft.copy(familyFriendly = it); onSaveSettings(draft)
+        }
+        SettingSwitchRow("Quiet hours (${draft.quietHoursStart}:00–${draft.quietHoursEnd}:00)", draft.quietHoursEnabled) {
+            draft = draft.copy(quietHoursEnabled = it); onSaveSettings(draft)
+        }
+        SettingSwitchRow("Instant Reflex mode (cached natural clips)", draft.reflexModeEnabled) {
+            draft = draft.copy(reflexModeEnabled = it); onSaveSettings(draft)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Reflex cache: ${reflexProgress.cachedCount} / ${reflexProgress.totalCount}",
+                fontSize = 12.sp,
+                color = AccentTeal,
+            )
+            OutlinedButton(onClick = onWarmReflexCache, enabled = !reflexProgress.isGenerating) {
+                Text(if (reflexProgress.isGenerating) "Warming…" else "Warm Cache", color = TextPrimary, fontSize = 12.sp)
+            }
+        }
+
+        HorizontalDivider(color = GlassBorder)
+        Text("Hardware & ESP32 Head (Preview)", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Text(
+            text = "Profile: $deviceProfileLabel · Recommended: $deviceModelHint",
+            fontSize = 12.sp,
+            color = AccentTeal,
+        )
+        SettingSwitchRow("Enable ESP32 BLE pan/tilt head interface", draft.esp32HeadEnabled) {
+            draft = draft.copy(esp32HeadEnabled = it); onSaveSettings(draft)
+        }
+        if (draft.esp32HeadEnabled) {
+            OutlinedTextField(
+                value = draft.esp32DeviceAddress,
+                onValueChange = { draft = draft.copy(esp32DeviceAddress = it) },
+                label = { Text("ESP32 BLE Address (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { onSaveSettings(draft) }, modifier = Modifier.weight(1f)) {
+                    Text("Save Address", color = TextPrimary, fontSize = 12.sp)
+                }
+                OutlinedButton(onClick = onTestActuatorCenter, modifier = Modifier.weight(1f)) {
+                    Text("Center Head", color = TextPrimary, fontSize = 12.sp)
+                }
+            }
+            Text("Status: $actuatorStatus", fontSize = 11.sp, color = TextSecondary)
+        }
+
         PerformanceDiagnosticsSection(
             stats = llmStats,
             deviceSnapshot = deviceSnapshot,
             onUnloadModel = onUnloadLocalModel,
             voiceStats = voiceStats,
             onUnloadVoiceModel = onUnloadVoiceModel,
+            latencySummary = latencySummary,
         )
 
         HorizontalDivider(color = GlassBorder)

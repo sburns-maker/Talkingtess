@@ -83,6 +83,26 @@ interface LocalLlmEngine {
         maxTokens: Int = 220,
         onVisibleToken: (String) -> Unit,
     ): String
+
+    suspend fun generateStreamWithOptions(
+        modelId: String,
+        contextSize: Int,
+        userText: String,
+        memoryContext: String,
+        history: List<ChatMessage>,
+        maxTokens: Int = 220,
+        personaOverride: String? = null,
+        historyBlockStep: Int = 1,
+        onVisibleToken: (String) -> Unit,
+    ): String = generateStream(
+        modelId = modelId,
+        contextSize = contextSize,
+        userText = userText,
+        memoryContext = memoryContext,
+        history = history,
+        maxTokens = maxTokens,
+        onVisibleToken = onVisibleToken,
+    )
 }
 
 /**

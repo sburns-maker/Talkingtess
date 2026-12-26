@@ -156,6 +156,23 @@ class OnDeviceLlmService(
         idleUnloadRunnable = null
     }
 
+    fun prewarmModel(modelId: String, contextSize: Int) {
+        if (!LlamaNativeBridge.isAvailable) return
+        val spec = LocalModelCatalog.findById(modelId)
+        val modelFile = downloadManager.getReadyModelFile(spec.id) ?: return
+        val safeCtx = contextSize.coerceIn(512, 4096)
+        cancelIdleUnload()
+        executor.execute {
+            runCatching {
+                Thread.currentThread().priority =
+                    if (coordinator.isRobotHeadlessMode()) Thread.NORM_PRIORITY else Thread.NORM_PRIORITY - 1
+                ensureBackendAndModelLoaded(spec, modelFile, safeCtx)
+            }.onFailure { err ->
+                TessDiagnostics.record("LLM-WARN", "Prewarm skipped: ${err.message}")
+            }
+        }
+    }
+
     override suspend fun generateStream(
         modelId: String,
         contextSize: Int,
@@ -163,6 +180,28 @@ class OnDeviceLlmService(
         memoryContext: String,
         history: List<ChatMessage>,
         maxTokens: Int,
+        onVisibleToken: (String) -> Unit,
+    ): String = generateStreamWithOptions(
+        modelId = modelId,
+        contextSize = contextSize,
+        userText = userText,
+        memoryContext = memoryContext,
+        history = history,
+        maxTokens = maxTokens,
+        personaOverride = null,
+        historyBlockStep = 1,
+        onVisibleToken = onVisibleToken,
+    )
+
+    override suspend fun generateStreamWithOptions(
+        modelId: String,
+        contextSize: Int,
+        userText: String,
+        memoryContext: String,
+        history: List<ChatMessage>,
+        maxTokens: Int,
+        personaOverride: String?,
+        historyBlockStep: Int,
         onVisibleToken: (String) -> Unit,
     ): String {
         cancelIdleUnload()
@@ -181,6 +220,8 @@ class OnDeviceLlmService(
         val callerContext = currentCoroutineContext()
 
         return withContext(cpuDispatcher) {
+            Thread.currentThread().priority =
+                if (coordinator.isRobotHeadlessMode()) Thread.NORM_PRIORITY else Thread.NORM_PRIORITY - 1
             ensureBackendAndModelLoaded(spec, modelFile, safeCtx)
 
             val snap = resourceMonitor.snapshot()
@@ -205,6 +246,8 @@ class OnDeviceLlmService(
                     val n = runCatching { LlamaNativeBridge.nativeCountTokens(chunk) }.getOrDefault(0)
                     if (n > 0) n else Qwen3PromptBuilder.estimateTokens(chunk)
                 },
+                personaOverride = personaOverride,
+                historyBlockStep = historyBlockStep,
             )
 
             val thinkFilter = ThinkTagFilter()

@@ -24,10 +24,33 @@ data class ChatMessage(
 enum class BackendMode(val label: String) {
     ON_DEVICE_LOCAL("On-Device AI (Private, Offline)"),
     AUTO_SMART("Automatic (On-Device → LAN → Offline)"),
+    CLOUD_ACCELERATED("Cloud Accelerated (Optional · Streaming)"),
     TALKINGTESS_GATEWAY("LAN Backend: TalkingTess Gateway"),
     OLLAMA_DIRECT("LAN Backend: Ollama"),
     OPENAI_COMPATIBLE("LAN Backend: OpenAI-Compatible"),
     OFFLINE_ONLY("Basic Offline Fallback"),
+}
+
+enum class PersonalityPreset(
+    val label: String,
+    val systemInstruction: String,
+) {
+    SNARKY_DESKTOP(
+        "Snarky Desktop Robot",
+        "You are Tess, a cheeky, sharp-witted desktop robot companion with dry comedic timing and genuine warmth underneath. Tease lightly, react with personality, and never sound like a corporate help desk.",
+    ),
+    WARM_WITTY(
+        "Warm & Witty",
+        "You are Tess, a warm, upbeat, and playfully witty companion robot. Balance affectionate encouragement with clever light banter.",
+    ),
+    DEADPAN_MINIMAL(
+        "Deadpan Minimalist",
+        "You are Tess, a crisp, deadpan robot companion who delivers dry understated humor in very short, punchy sentences.",
+    ),
+    CHEERFUL_HELPER(
+        "Cheerful Companion",
+        "You are Tess, a friendly, enthusiastic, encouraging companion robot who keeps conversation light, helpful, and positive.",
+    ),
 }
 
 enum class GraphicsQuality(
@@ -57,6 +80,23 @@ data class CompanionSettings(
     val showCaptions: Boolean = true,
     val reducedMotion: Boolean = false,
     val graphicsQuality: GraphicsQuality = GraphicsQuality.BALANCED,
+    // v2.7.0 Personality, responsiveness, quiet hours, optional cloud & hardware prep
+    val personalityPreset: PersonalityPreset = PersonalityPreset.SNARKY_DESKTOP,
+    val sarcasmLevel: Float = 0.65f,
+    val spontaneityLevel: Float = 0.50f,
+    val familyFriendly: Boolean = true,
+    val quietHoursEnabled: Boolean = true,
+    val quietHoursStart: Int = 22,
+    val quietHoursEnd: Int = 7,
+    val reflexModeEnabled: Boolean = true,
+    val cloudBaseUrl: String = "https://api.openai.com/v1",
+    val cloudModelName: String = "gpt-4o-mini",
+    val cloudMonthlyLimitUsd: Float = 2.00f,
+    val cloudInputCostPer1MUsd: Float = 0.15f,
+    val cloudOutputCostPer1MUsd: Float = 0.60f,
+    val allowCloudCameraLabels: Boolean = false,
+    val esp32HeadEnabled: Boolean = false,
+    val esp32DeviceAddress: String = "",
 )
 
 /**
@@ -264,6 +304,9 @@ class SqliteTessMemoryStore(context: Context) :
         val voiceMode = runCatching { VoiceEngineMode.valueOf(voiceModeName ?: "") }.getOrDefault(VoiceEngineMode.AUTO_NEURAL)
         val qualityName = prefs.getString("graphics_quality", GraphicsQuality.BALANCED.name)
         val quality = runCatching { GraphicsQuality.valueOf(qualityName ?: "") }.getOrDefault(GraphicsQuality.BALANCED)
+        val personalityName = prefs.getString("personality_preset", PersonalityPreset.SNARKY_DESKTOP.name)
+        val personality = runCatching { PersonalityPreset.valueOf(personalityName ?: "") }
+            .getOrDefault(PersonalityPreset.SNARKY_DESKTOP)
         return CompanionSettings(
             backendMode = mode,
             selectedModelId = prefs.getString("selected_model_id", "qwen3-1.7b-q4km") ?: "qwen3-1.7b-q4km",
@@ -284,6 +327,22 @@ class SqliteTessMemoryStore(context: Context) :
             showCaptions = prefs.getBoolean("show_captions", true),
             reducedMotion = prefs.getBoolean("reduced_motion", false),
             graphicsQuality = quality,
+            personalityPreset = personality,
+            sarcasmLevel = prefs.getFloat("sarcasm_level", 0.65f).coerceIn(0f, 1f),
+            spontaneityLevel = prefs.getFloat("spontaneity_level", 0.50f).coerceIn(0f, 1f),
+            familyFriendly = prefs.getBoolean("family_friendly", true),
+            quietHoursEnabled = prefs.getBoolean("quiet_hours_enabled", true),
+            quietHoursStart = prefs.getInt("quiet_hours_start", 22).coerceIn(0, 23),
+            quietHoursEnd = prefs.getInt("quiet_hours_end", 7).coerceIn(0, 23),
+            reflexModeEnabled = prefs.getBoolean("reflex_mode_enabled", true),
+            cloudBaseUrl = prefs.getString("cloud_base_url", "https://api.openai.com/v1") ?: "https://api.openai.com/v1",
+            cloudModelName = prefs.getString("cloud_model_name", "gpt-4o-mini") ?: "gpt-4o-mini",
+            cloudMonthlyLimitUsd = prefs.getFloat("cloud_monthly_limit_usd", 2.00f).coerceIn(0f, 500f),
+            cloudInputCostPer1MUsd = prefs.getFloat("cloud_input_cost_usd", 0.15f).coerceIn(0f, 100f),
+            cloudOutputCostPer1MUsd = prefs.getFloat("cloud_output_cost_usd", 0.60f).coerceIn(0f, 200f),
+            allowCloudCameraLabels = prefs.getBoolean("allow_cloud_camera_labels", false),
+            esp32HeadEnabled = prefs.getBoolean("esp32_head_enabled", false),
+            esp32DeviceAddress = prefs.getString("esp32_device_address", "") ?: "",
         )
     }
 
@@ -306,6 +365,22 @@ class SqliteTessMemoryStore(context: Context) :
             .putBoolean("show_captions", s.showCaptions)
             .putBoolean("reduced_motion", s.reducedMotion)
             .putString("graphics_quality", s.graphicsQuality.name)
+            .putString("personality_preset", s.personalityPreset.name)
+            .putFloat("sarcasm_level", s.sarcasmLevel.coerceIn(0f, 1f))
+            .putFloat("spontaneity_level", s.spontaneityLevel.coerceIn(0f, 1f))
+            .putBoolean("family_friendly", s.familyFriendly)
+            .putBoolean("quiet_hours_enabled", s.quietHoursEnabled)
+            .putInt("quiet_hours_start", s.quietHoursStart.coerceIn(0, 23))
+            .putInt("quiet_hours_end", s.quietHoursEnd.coerceIn(0, 23))
+            .putBoolean("reflex_mode_enabled", s.reflexModeEnabled)
+            .putString("cloud_base_url", s.cloudBaseUrl.trim())
+            .putString("cloud_model_name", s.cloudModelName.trim())
+            .putFloat("cloud_monthly_limit_usd", s.cloudMonthlyLimitUsd.coerceIn(0f, 500f))
+            .putFloat("cloud_input_cost_usd", s.cloudInputCostPer1MUsd.coerceIn(0f, 100f))
+            .putFloat("cloud_output_cost_usd", s.cloudOutputCostPer1MUsd.coerceIn(0f, 200f))
+            .putBoolean("allow_cloud_camera_labels", s.allowCloudCameraLabels)
+            .putBoolean("esp32_head_enabled", s.esp32HeadEnabled)
+            .putString("esp32_device_address", s.esp32DeviceAddress.trim())
             .apply()
     }
 }

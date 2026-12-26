@@ -185,6 +185,26 @@ class KokoroTtsService(
         idleUnloadRunnable = null
     }
 
+    fun prewarmPack(packId: String, voiceId: String) {
+        if (!nativeAvailable) return
+        val spec = KokoroVoiceCatalog.findPackById(packId)
+        val voice = KokoroVoiceCatalog.findVoiceById(voiceId)
+        val packDir = downloadManager.getInstalledPackDir(spec.id) ?: return
+        cancelIdleUnload()
+        executor.execute {
+            runCatching {
+                Thread.currentThread().priority =
+                    if (coordinator.isRobotHeadlessMode()) Thread.NORM_PRIORITY else Thread.NORM_PRIORITY - 1
+                val snap = resourceMonitor.snapshot()
+                val targetThreads = coordinator.recommendTtsThreads(snap)
+                val tnPath = downloadManager.getEnglishTnPathOrNull().orEmpty()
+                ensureLoadedOnWorker(spec, packDir, voice, tnPath, targetThreads)
+            }.onFailure { err ->
+                TessDiagnostics.record("KOKORO-WARN", "Prewarm skipped: ${err.message}")
+            }
+        }
+    }
+
     override suspend fun synthesizeSentence(
         packId: String,
         voiceId: String,
@@ -211,6 +231,8 @@ class KokoroTtsService(
                 throw CancellationException("Kokoro synthesis cancelled before start")
             }
 
+            Thread.currentThread().priority =
+                if (coordinator.isRobotHeadlessMode()) Thread.NORM_PRIORITY else Thread.NORM_PRIORITY - 1
             coordinator.setTtsSynthesizing(true)
             try {
                 val snap = resourceMonitor.snapshot()

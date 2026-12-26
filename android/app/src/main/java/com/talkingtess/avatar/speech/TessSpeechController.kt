@@ -18,6 +18,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.talkingtess.avatar.diagnostics.LatencyTracker
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
 import com.talkingtess.avatar.lipsync.AudioFormantAnalyzer
 import com.talkingtess.avatar.lipsync.LipSyncEngine
@@ -50,7 +51,7 @@ data class VoicePlaybackConfig(
 )
 
 private sealed class NeuralQueueItem {
-    data class Audio(val speech: SynthesizedSpeech, val genId: Long) : NeuralQueueItem()
+    data class Audio(val speech: SynthesizedSpeech, val genId: Long, val cacheHit: Boolean = false) : NeuralQueueItem()
     data class FallbackText(val text: String, val genId: Long) : NeuralQueueItem()
     data class End(val genId: Long) : NeuralQueueItem()
 }
@@ -59,9 +60,10 @@ private sealed class NeuralQueueItem {
  * Bidirectional native Android voice controller (100% independent of the 3D renderer):
  *  - Primary: offline Kokoro 82M neural TTS via sherpa-onnx with producer-consumer AudioTrack
  *    streaming so sentence N+1 synthesizes while sentence N plays with sample-accurate lip sync
+ *  - Reflex fast path: direct AudioTrack playback of pre-synthesized .rfx clips (0 ms TTS synth)
  *  - Fallback: multi-engine Android TTS with Google Speech Services discovery, WAV watchdog,
  *    AudioFocus/STREAM_MUSIC volume check, and silent visual lip-sync fallback
- *  - Hardened `SpeechRecognizer` microphone input with live RMS streaming
+ *  - Hardened `SpeechRecognizer` microphone input with VAD early-endpointing & latency hooks
  */
 class TessSpeechController(
     private val context: Context,
@@ -75,12 +77,17 @@ class TessSpeechController(
     private val onAudioWarning: (String) -> Unit = {},
     private val neuralTts: NeuralTtsEngine? = null,
     private val voiceConfigProvider: () -> VoicePlaybackConfig = { VoicePlaybackConfig() },
+    private val latencyTracker: LatencyTracker? = null,
 ) {
     companion object {
         private const val TAG = "TessSpeechController"
         private const val GOOGLE_TTS_PKG = "com.google.android.tts"
         private const val SYNTH_WATCHDOG_MS = 1500L
         private const val INIT_QUEUE_TIMEOUT_MS = 3200L
+        private const val VAD_POLL_MS = 120L
+        private const val COMPLETE_SILENCE_MS = 750L
+        private const val POSSIBLY_COMPLETE_SILENCE_MS = 550L
+        private const val MIN_SPEECH_MS = 400L
     }
 
     private val appContext = context.applicationContext ?: context
@@ -114,6 +121,13 @@ class TessSpeechController(
     private var initQueueTimeout: Runnable? = null
     private var silentEndRunnable: Runnable? = null
 
+    // VAD early end-of-speech state
+    private val vadTracker = VadEndpointTracker()
+    private var vadCheckRunnable: Runnable? = null
+    private val activeTurnId = AtomicLong(0L)
+    @Volatile
+    private var playbackLatencyReportedForGen: Long = -1L
+
     // Producer-consumer neural TTS (Kokoro 82M) state
     private val neuralScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val speechGenId = AtomicLong(0L)
@@ -140,6 +154,8 @@ class TessSpeechController(
     init {
         safeInitTts(null)
     }
+
+    fun isSpeakingNow(): Boolean = isSpeaking || neuralPlaybackActive.get() || activeNeuralUsingTrack
 
     fun getTtsStatusSummary(): String {
         val cfg = voiceConfigProvider()
@@ -306,6 +322,11 @@ class TessSpeechController(
                     isSpeaking = true
                     speakingStartMs = System.currentTimeMillis()
                     usingMediaPlayer = false
+                    val tid = activeTurnId.get()
+                    if (tid > 0L) {
+                        latencyTracker?.markFirstAudioReady(tid, cacheHit = false)
+                        latencyTracker?.markAudioPlaybackStarted(tid)
+                    }
                     TessDiagnostics.record("TTS", "Direct utterance started id=${utteranceId?.take(6)}")
                     onSpeakingStarted()
                 }
@@ -421,6 +442,9 @@ class TessSpeechController(
             return
         }
         destroyRecognizer()
+        vadTracker.reset()
+        latencyTracker?.resetPendingSpeech()
+        cancelVadPolling()
         val sr = if (localOnly && Build.VERSION.SDK_INT >= 31)
             SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
         else SpeechRecognizer.createSpeechRecognizer(appContext)
@@ -429,7 +453,7 @@ class TessSpeechController(
             override fun onReadyForSpeech(params: Bundle?) {
                 if (speechRecognizer !== sr) return
                 isListening = true
-                TessDiagnostics.record("MIC", "Ready for speech")
+                TessDiagnostics.record("MIC", "Ready for speech (localOnly=$localOnly)")
             }
 
             override fun onBeginningOfSpeech() = Unit
@@ -437,6 +461,10 @@ class TessSpeechController(
             override fun onRmsChanged(rmsdB: Float) {
                 if (speechRecognizer !== sr) return
                 val norm = ((rmsdB + 2f) / 11f).coerceIn(0f, 1f)
+                val nowMs = System.nanoTime() / 1_000_000L
+                if (vadTracker.onRms(norm, nowMs)) {
+                    latencyTracker?.onVoiceActivityRms(nowMs)
+                }
                 onListeningRms(norm)
             }
 
@@ -444,11 +472,14 @@ class TessSpeechController(
 
             override fun onEndOfSpeech() {
                 if (speechRecognizer !== sr) return
+                cancelVadPolling()
+                latencyTracker?.onSpeechEndDetected(System.nanoTime() / 1_000_000L)
                 onListeningRms(0f)
             }
 
             override fun onError(error: Int) {
                 if (speechRecognizer !== sr) return
+                cancelVadPolling()
                 isListening = false
                 onListeningRms(0f)
                 TessDiagnostics.record("MIC", "onError code=$error")
@@ -470,6 +501,7 @@ class TessSpeechController(
 
             override fun onResults(results: Bundle?) {
                 if (speechRecognizer !== sr) return
+                cancelVadPolling()
                 isListening = false
                 onListeningRms(0f)
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -490,6 +522,9 @@ class TessSpeechController(
                     ?.trim()
                     .orEmpty()
                 if (partial.isNotEmpty()) {
+                    val nowMs = System.nanoTime() / 1_000_000L
+                    vadTracker.onPartial(partial, nowMs)
+                    scheduleVadPolling(sr)
                     onPartialTranscript(partial)
                 }
             }
@@ -500,15 +535,48 @@ class TessSpeechController(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toLanguageTag())
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, !localOnly)
+            // Enable partial results even in localOnly robot mode for faster VAD end-of-speech detection.
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, COMPLETE_SILENCE_MS)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, POSSIBLY_COMPLETE_SILENCE_MS)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, MIN_SPEECH_MS)
             if (localOnly) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         sr.startListening(intent)
     }
 
+    private fun scheduleVadPolling(sr: SpeechRecognizer) {
+        if (vadCheckRunnable != null) return
+        val r = object : Runnable {
+            override fun run() {
+                if (speechRecognizer !== sr || !isListening) {
+                    vadCheckRunnable = null
+                    return
+                }
+                val nowMs = System.nanoTime() / 1_000_000L
+                if (vadTracker.shouldTriggerEarlyEndpoint(nowMs)) {
+                    vadCheckRunnable = null
+                    latencyTracker?.onSpeechEndDetected(nowMs)
+                    TessDiagnostics.record("VAD", "Early end-of-speech triggered")
+                    runCatching { sr.stopListening() }
+                    return
+                }
+                mainHandler.postDelayed(this, VAD_POLL_MS)
+            }
+        }
+        vadCheckRunnable = r
+        mainHandler.postDelayed(r, VAD_POLL_MS)
+    }
+
+    private fun cancelVadPolling() {
+        vadCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        vadCheckRunnable = null
+    }
+
     fun stopListening() {
         val action = Runnable {
+            cancelVadPolling()
             isListening = false
             onListeningRms(0f)
             destroyRecognizer()
@@ -610,13 +678,58 @@ class TessSpeechController(
         synthesizeThenPlayOrDirect(engine, clean)
     }
 
+    /** Plays a pre-synthesized Reflex `.rfx` clip directly on AudioTrack, bypassing TTS synthesis. */
+    fun playSynthesizedDirect(speech: SynthesizedSpeech, turnId: Long = 0L) {
+        val requestedGen = speechGenId.get()
+        mainHandler.post {
+            if (speechGenId.get() != requestedGen) return@post
+            stopSpeakingNow()
+            activeTurnId.set(turnId)
+            checkMediaVolumeAndRequestFocus()
+            val genId = speechGenId.incrementAndGet()
+            playbackLatencyReportedForGen = -1L
+            neuralPlaybackActive.set(true)
+            streamOpen = false
+            streamCallbackFiredStart = false
+            ensureNeuralWorkersRunning()
+            if (turnId > 0L) {
+                latencyTracker?.markFirstSentenceEnqueued(turnId)
+                latencyTracker?.markFirstAudioReady(turnId, cacheHit = true)
+            }
+            neuralPlayQueue.offer(NeuralQueueItem.Audio(speech, genId, cacheHit = true))
+            neuralPlayQueue.offer(NeuralQueueItem.End(genId))
+        }
+    }
+
+    /** Enqueues a pre-synthesized clip (e.g., Deep Thinking filler) into an active streaming turn. */
+    fun enqueuePreSynthesizedSpeech(speech: SynthesizedSpeech, turnId: Long = 0L) {
+        mainHandler.post {
+            if (turnId > 0L) activeTurnId.set(turnId)
+            if (!streamOpen) {
+                streamOpen = true
+                streamCallbackFiredStart = false
+                checkMediaVolumeAndRequestFocus()
+            }
+            neuralPlaybackActive.set(true)
+            ensureNeuralWorkersRunning()
+            val genId = speechGenId.get()
+            if (turnId > 0L) {
+                latencyTracker?.markFirstSentenceEnqueued(turnId)
+                latencyTracker?.markFirstAudioReady(turnId, cacheHit = true)
+            }
+            neuralPlayQueue.offer(NeuralQueueItem.Audio(speech, genId, cacheHit = true))
+        }
+    }
+
     /**
      * Begins a streamed multi-sentence reply. Interrupts any previous speech and keeps
      * SPEAKING continuous until [endStreamSpeech] is called AND the queue drains.
      */
-    fun beginStreamSpeech() {
+    fun beginStreamSpeech(turnId: Long = 0L) {
         mainHandler.post {
             stopSpeakingNow()
+            activeTurnId.set(turnId)
+            playbackLatencyReportedForGen = -1L
             streamOpen = true
             streamCallbackFiredStart = false
             checkMediaVolumeAndRequestFocus()
@@ -638,6 +751,8 @@ class TessSpeechController(
         val clean = sentence.trim()
         if (clean.isEmpty()) return
         mainHandler.post {
+            val tid = activeTurnId.get()
+            if (tid > 0L) latencyTracker?.markFirstSentenceEnqueued(tid)
             if (!streamOpen) {
                 streamOpen = true
                 streamCallbackFiredStart = false
@@ -712,7 +827,9 @@ class TessSpeechController(
                     }
                     if (genId != speechGenId.get()) continue
                     if (synthesized != null) {
-                        neuralPlayQueue.offer(NeuralQueueItem.Audio(synthesized, genId))
+                        val tid = activeTurnId.get()
+                        if (tid > 0L) latencyTracker?.markFirstAudioReady(tid, cacheHit = false)
+                        neuralPlayQueue.offer(NeuralQueueItem.Audio(synthesized, genId, cacheHit = false))
                     } else {
                         neuralPlayQueue.offer(NeuralQueueItem.FallbackText(text, genId))
                     }
@@ -836,6 +953,11 @@ class TessSpeechController(
 
         try {
             track.play()
+            val tid = activeTurnId.get()
+            if (tid > 0L && playbackLatencyReportedForGen != genId) {
+                playbackLatencyReportedForGen = genId
+                latencyTracker?.markAudioPlaybackStarted(tid)
+            }
             val pcm = speech.pcm16
             val chunkSamples = (sr / 40).coerceAtLeast(256) // 25 ms write chunks for fast interrupt response
             var offset = 0
@@ -1076,6 +1198,11 @@ class TessSpeechController(
             usingMediaPlayer = true
             isSpeaking = true
             speakingStartMs = System.currentTimeMillis()
+            val tid = activeTurnId.get()
+            if (tid > 0L) {
+                latencyTracker?.markFirstAudioReady(tid, cacheHit = false)
+                latencyTracker?.markAudioPlaybackStarted(tid)
+            }
             TessDiagnostics.record("AUDIO", "MediaPlayer started (${wavBytes.size} bytes)")
             onSpeakingStarted()
         } catch (t: Throwable) {
@@ -1195,6 +1322,7 @@ class TessSpeechController(
 
     fun release() {
         released = true
+        cancelVadPolling()
         stopListening()
         stopSpeaking()
         neuralProducerJob?.cancel()

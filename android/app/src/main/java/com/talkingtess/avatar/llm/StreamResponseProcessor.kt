@@ -90,8 +90,12 @@ class ThinkTagFilter {
 class SentenceChunker(
     private val maxClauseChars: Int = 160,
     private val minSentenceChars: Int = 8,
+    private val eagerFirstClause: Boolean = false,
+    private val firstClauseMinChars: Int = 24,
+    private val firstClauseMaxChars: Int = 72,
 ) {
     private val buffer = StringBuilder()
+    private var emittedFirstChunk = false
 
     fun consume(chunk: String): List<String> {
         if (chunk.isEmpty()) return emptyList()
@@ -109,6 +113,20 @@ class SentenceChunker(
                 val clean = cleanForSpeech(raw)
                 if (clean.isNotEmpty()) {
                     emitted.add(clean)
+                    emittedFirstChunk = true
+                }
+            } else if (eagerFirstClause && !emittedFirstChunk && buffer.length >= firstClauseMinChars) {
+                val clauseBreak = findEagerFirstClauseBreak(buffer)
+                if (clauseBreak <= 0) break
+                val raw = buffer.substring(0, clauseBreak).trim()
+                buffer.delete(0, clauseBreak)
+                while (buffer.isNotEmpty() && buffer[0].isWhitespace()) {
+                    buffer.deleteCharAt(0)
+                }
+                val clean = cleanForSpeech(raw)
+                if (clean.isNotEmpty()) {
+                    emitted.add(clean)
+                    emittedFirstChunk = true
                 }
             } else if (buffer.length > maxClauseChars) {
                 val softSplit = findSoftClauseBreak(buffer, maxClauseChars)
@@ -121,12 +139,32 @@ class SentenceChunker(
                 val clean = cleanForSpeech(raw)
                 if (clean.isNotEmpty()) {
                     emitted.add(clean)
+                    emittedFirstChunk = true
                 }
             } else {
                 break
             }
         }
         return emitted
+    }
+
+    private fun findEagerFirstClauseBreak(text: CharSequence): Int {
+        // Prefer natural prosodic pause punctuation once enough words are buffered.
+        for (i in (firstClauseMinChars - 1) until text.length) {
+            val c = text[i]
+            if (c == ',' || c == ';' || c == ':' || c == '—' || c == '–') {
+                if (i + 1 < text.length && text[i + 1].isWhitespace()) {
+                    return i + 1
+                }
+            }
+        }
+        // Fallback: split on whitespace if first clause runs long without punctuation.
+        if (text.length >= firstClauseMaxChars) {
+            for (i in minOf(firstClauseMaxChars, text.length - 1) downTo firstClauseMinChars) {
+                if (text[i].isWhitespace()) return i
+            }
+        }
+        return -1
     }
 
     fun flushRemainder(): String? {

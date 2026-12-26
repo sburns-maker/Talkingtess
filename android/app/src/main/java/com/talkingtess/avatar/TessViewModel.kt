@@ -2,20 +2,26 @@ package com.talkingtess.avatar
 
 import android.app.Application
 import android.os.SystemClock
-import com.talkingtess.avatar.robot.RobotCommands
-import com.talkingtess.avatar.robot.RobotInitiative
-import java.util.Calendar
-import kotlinx.coroutines.delay
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.talkingtess.avatar.ai.BackendHealth
+import com.talkingtess.avatar.ai.CloudUsageSnapshot
+import com.talkingtess.avatar.ai.CloudUsageTracker
 import com.talkingtess.avatar.ai.EmotionClassifier
+import com.talkingtess.avatar.ai.ResponseTierCoordinator
+import com.talkingtess.avatar.ai.SharedPrefsUsageStore
 import com.talkingtess.avatar.ai.TessBrain
 import com.talkingtess.avatar.animation.AvatarPose
 import com.talkingtess.avatar.animation.ConversationPhase
 import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.animation.FacialAnimationController
+import com.talkingtess.avatar.diagnostics.LatencySummary
+import com.talkingtess.avatar.diagnostics.LatencyTracker
+import com.talkingtess.avatar.diagnostics.ResponseTier
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
+import com.talkingtess.avatar.hardware.DeviceProfile
+import com.talkingtess.avatar.hardware.DeviceProfileTier
+import com.talkingtess.avatar.hardware.HeadActuatorBridge
 import com.talkingtess.avatar.lipsync.LipSyncEngine
 import com.talkingtess.avatar.llm.CpuWorkloadCoordinator
 import com.talkingtess.avatar.llm.DeviceResourceMonitor
@@ -30,9 +36,18 @@ import com.talkingtess.avatar.memory.ChatMessage
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryNote
 import com.talkingtess.avatar.memory.SqliteTessMemoryStore
+import com.talkingtess.avatar.robot.ReflexEntry
+import com.talkingtess.avatar.robot.ReflexSelector
+import com.talkingtess.avatar.robot.RobotCommands
+import com.talkingtess.avatar.robot.RobotExpression
+import com.talkingtess.avatar.robot.RobotInitiative
+import com.talkingtess.avatar.security.AndroidKeystoreCredentialVault
+import com.talkingtess.avatar.speech.EchoAndLoopGuard
 import com.talkingtess.avatar.speech.KokoroTtsService
 import com.talkingtess.avatar.speech.KokoroVoiceCatalog
 import com.talkingtess.avatar.speech.NeuralTtsStats
+import com.talkingtess.avatar.speech.ReflexAudioCache
+import com.talkingtess.avatar.speech.ReflexCacheProgress
 import com.talkingtess.avatar.speech.TessSpeechController
 import com.talkingtess.avatar.speech.VoiceDownloadState
 import com.talkingtess.avatar.speech.VoiceEngineMode
@@ -40,11 +55,14 @@ import com.talkingtess.avatar.speech.VoiceModelDownloadManager
 import com.talkingtess.avatar.speech.VoicePlaybackConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Calendar
 
 data class CallUiState(
     val phase: ConversationPhase = ConversationPhase.IDLE,
@@ -68,6 +86,8 @@ data class CallUiState(
     val robotCompanion: Boolean = false,
     val robotPresence: Boolean = false,
     val robotAmbientLook: Boolean = false,
+    val robotExpression: RobotExpression = RobotExpression.NEUTRAL,
+    val cloudKeyMasked: String = "Not configured",
 )
 
 class TessViewModel(application: Application) : AndroidViewModel(application) {
@@ -76,15 +96,43 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     val animationController = FacialAnimationController(lipSync)
     val resourceMonitor = DeviceResourceMonitor(application)
     val cpuCoordinator = CpuWorkloadCoordinator()
+    val latencyTracker = LatencyTracker()
+
+    // Secure optional cloud credential vault & monthly budget tracker
+    val credentialVault = AndroidKeystoreCredentialVault(application)
+    val cloudUsageTracker = CloudUsageTracker(SharedPrefsUsageStore(application))
+
+    // Hardware profile & optional ESP32 BLE head actuator bridge (safe software-only default)
+    val deviceProfile: DeviceProfileTier = DeviceProfile.detect(
+        totalRamMb = resourceMonitor.snapshot().totalRamMb,
+        cpuCores = resourceMonitor.snapshot().cpuCores,
+    )
+    val headActuator = HeadActuatorBridge()
 
     // On-device LLM (Qwen3 via llama.cpp)
     val downloadManager = ModelDownloadManager(application)
     val localLlmService = OnDeviceLlmService(application, downloadManager, resourceMonitor, cpuCoordinator)
-    private val brain = TessBrain(memoryStore, localLlm = localLlmService)
+    private val brain = TessBrain(
+        memory = memoryStore,
+        localLlm = localLlmService,
+        credentialStore = credentialVault,
+        usageTracker = cloudUsageTracker,
+        latencyTracker = latencyTracker,
+    )
 
-    // On-device neural TTS (Kokoro 82M via sherpa-onnx)
+    // On-device neural TTS (Kokoro 82M via sherpa-onnx) + Reflex PCM cache
     val voiceDownloadManager = VoiceModelDownloadManager(application)
     val kokoroTtsService = KokoroTtsService(application, voiceDownloadManager, resourceMonitor, cpuCoordinator)
+    private val reflexSelector = ReflexSelector()
+    private val tierCoordinator = ResponseTierCoordinator(reflexSelector)
+    private val echoGuard = EchoAndLoopGuard()
+    val reflexAudioCache = ReflexAudioCache(
+        cacheRootDir = File(application.filesDir, "reflex_cache"),
+        neuralTts = kokoroTtsService,
+        cpuCoordinator = cpuCoordinator,
+        resourceMonitor = resourceMonitor,
+        isLiveSpeechBusy = { _uiState.value.phase != ConversationPhase.IDLE || speechController.isSpeakingNow() },
+    )
 
     private val _uiState = MutableStateFlow(CallUiState())
     val uiState: StateFlow<CallUiState> = _uiState.asStateFlow()
@@ -93,6 +141,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     val llmStats: StateFlow<LlmPerformanceStats> = localLlmService.stats
     val voiceDownloadStates: StateFlow<Map<String, VoiceDownloadState>> = voiceDownloadManager.states
     val neuralTtsStats: StateFlow<NeuralTtsStats> = kokoroTtsService.stats
+    val latencySummary: StateFlow<LatencySummary> = latencyTracker.summary
+    val reflexCacheProgress: StateFlow<ReflexCacheProgress> = reflexAudioCache.progress
+    val cloudUsage: StateFlow<CloudUsageSnapshot> = cloudUsageTracker.usage
 
     @Volatile
     private var liveMicLevel: Float = 0f
@@ -106,6 +157,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private var nextLookId = 0L
     private val initiative = RobotInitiative()
     private var robotUnsolicitedSpeech = false
+    private var lastSpokenText = ""
+    private var lastSpokenEndedMs = 0L
     private fun localHour() = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
     val speechController = TessSpeechController(
@@ -124,17 +177,35 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val hint = EmotionClassifier.inferEmotion(partial)
-            if ((!robotMode || !_uiState.value.robotArmed) && (hint == Emotion.EMPATHETIC || hint == Emotion.LAUGHING || hint == Emotion.CURIOUS)) {
-                animationController.setEmotionState(hint, 0.7f)
-                _uiState.update { it.copy(emotion = hint) }
+            if (!robotMode || !_uiState.value.robotArmed) {
+                if (hint == Emotion.EMPATHETIC || hint == Emotion.LAUGHING || hint == Emotion.CURIOUS) {
+                    animationController.setEmotionState(hint, 0.7f)
+                    _uiState.update { it.copy(emotion = hint) }
+                }
             }
         },
         onFinalTranscript = { transcript ->
             liveMicLevel = 0f
             _uiState.update { it.copy(partialTranscript = "", micLevel = 0f) }
+            val nowMs = SystemClock.elapsedRealtime()
+            // Reject Tess's own speaker output leaking into the microphone.
+            if (echoGuard.isSelfEcho(transcript, nowMs)) {
+                TessDiagnostics.record("ECHO", "Rejected suspected self-echo len=${transcript.length}")
+                if (robotMode && _uiState.value.robotArmed) {
+                    animationController.phase = ConversationPhase.IDLE
+                    _uiState.update { it.copy(phase = ConversationPhase.IDLE, statusText = "Live · Ready") }
+                    scheduleRobotListen()
+                } else {
+                    animationController.phase = ConversationPhase.IDLE
+                    _uiState.update { it.copy(phase = ConversationPhase.IDLE, statusText = "Live · Ready") }
+                }
+                return@TessSpeechController
+            }
             if (robotMode) {
                 if (_uiState.value.phase == ConversationPhase.LISTENING) handleRobotTranscript(transcript)
-            } else sendMessage(transcript)
+            } else {
+                sendMessage(transcript)
+            }
         },
         onListeningStopped = { errorMsg ->
             liveMicLevel = 0f
@@ -145,6 +216,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     micLevel = 0f,
                     statusText = "Live · Ready",
                     errorBanner = errorMsg,
+                    robotExpression = if (robotMode) idleRobotExpr() else it.robotExpression,
                 )
             }
             if (robotMode && _uiState.value.robotArmed) {
@@ -161,6 +233,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             }
         },
         onSpeakingFinished = {
+            lastSpokenEndedMs = SystemClock.elapsedRealtime()
+            if (lastSpokenText.isNotEmpty()) {
+                echoGuard.recordTessSpeech(lastSpokenText, lastSpokenEndedMs)
+            }
             animationController.phase = ConversationPhase.IDLE
             _uiState.update {
                 it.copy(
@@ -170,14 +246,23 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (robotMode) {
                 if (_uiState.value.robotArmed) {
-                    if (!robotUnsolicitedSpeech) robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+                    if (!robotUnsolicitedSpeech) robotFollowUpUntil = lastSpokenEndedMs + 45_000L
                     else robotFollowUpUntil = 0L
                     robotUnsolicitedSpeech = false
-                    initiative.activity(SystemClock.elapsedRealtime())
+                    initiative.activity(lastSpokenEndedMs)
                     scheduleRobotListen()
+                } else {
+                    // Gently settle back to neutral after speech when unarmed
+                    _uiState.update { it.copy(robotExpression = RobotExpression.NEUTRAL) }
                 }
             } else if (_uiState.value.settings.handsFreeLoop) {
-                startListening()
+                val reopenDelay = echoGuard.recommendedMicReopenDelayMs(lastSpokenEndedMs, 420L)
+                viewModelScope.launch {
+                    delay(reopenDelay)
+                    if (!robotMode && _uiState.value.settings.handsFreeLoop && _uiState.value.phase == ConversationPhase.IDLE) {
+                        startListening()
+                    }
+                }
             }
         },
         onAudioWarning = { warning ->
@@ -193,22 +278,45 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 speed = s.speechSpeed,
             )
         },
+        latencyTracker = latencyTracker,
     )
 
     init {
         TessDiagnostics.init(application)
         val loadedSettings = memoryStore.loadSettings()
         animationController.reducedMotion = loadedSettings.reducedMotion
+        headActuator.enabled = loadedSettings.esp32HeadEnabled
         localLlmService.syncCatalogStatus(loadedSettings.selectedModelId)
         kokoroTtsService.syncCatalogStatus(loadedSettings.selectedVoicePackId, loadedSettings.selectedVoiceId)
+        reflexAudioCache.refreshProgress(
+            loadedSettings.selectedVoicePackId,
+            loadedSettings.selectedVoiceId,
+            loadedSettings.speechSpeed,
+        )
         _uiState.update {
             it.copy(
                 settings = loadedSettings,
                 notes = memoryStore.listNotes(),
                 history = memoryStore.recentHistory(30),
                 sourceLabel = resolveSourceLabel(loadedSettings),
+                cloudKeyMasked = credentialVault.maskedSummary(),
             )
         }
+        TessDiagnostics.record(
+            "HW",
+            "DeviceProfile=${deviceProfile.displayName} robotThreads=${deviceProfile.recommendedRobotLlmThreads} ctx=${deviceProfile.recommendedContextSize}",
+        )
+    }
+
+    private fun idleRobotExpr(): RobotExpression {
+        val s = _uiState.value.settings
+        return initiative.idleExpression(
+            now = SystemClock.elapsedRealtime(),
+            hour = localHour(),
+            quietEnabled = s.quietHoursEnabled,
+            quietStart = s.quietHoursStart,
+            quietEnd = s.quietHoursEnd,
+        )
     }
 
     private fun resolveSourceLabel(settings: CompanionSettings): String {
@@ -219,6 +327,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     "On-Device (${modelSpec.displayName})"
                 } else {
                     "On-Device (No model)"
+                }
+            BackendMode.CLOUD_ACCELERATED ->
+                if (credentialVault.hasCloudApiKey()) {
+                    "Cloud (${settings.cloudModelName})"
+                } else {
+                    "Cloud (Key not set)"
                 }
             BackendMode.OFFLINE_ONLY -> "Basic Offline"
             BackendMode.TALKINGTESS_GATEWAY -> "TalkingTess Gateway"
@@ -236,6 +350,55 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     fun deviceSnapshot(): DeviceResourceSnapshot = resourceMonitor.snapshot()
     fun modelStorageUsedBytes(): Long = downloadManager.totalStorageUsedBytes()
     fun voiceStorageUsedBytes(): Long = voiceDownloadManager.totalStorageUsedBytes()
+
+    // Cloud credential & budget actions
+    fun saveCloudApiKey(apiKey: String) {
+        credentialVault.setCloudApiKey(apiKey)
+        val current = _uiState.value.settings
+        _uiState.update {
+            it.copy(
+                cloudKeyMasked = credentialVault.maskedSummary(),
+                sourceLabel = resolveSourceLabel(current),
+            )
+        }
+    }
+
+    fun clearCloudApiKey() {
+        credentialVault.clearCloudApiKey()
+        val current = _uiState.value.settings
+        _uiState.update {
+            it.copy(
+                cloudKeyMasked = credentialVault.maskedSummary(),
+                sourceLabel = resolveSourceLabel(current),
+            )
+        }
+    }
+
+    fun resetCloudUsage() {
+        cloudUsageTracker.resetUsage()
+    }
+
+    // Reflex cache warmup
+    fun warmReflexCacheNow() {
+        val s = _uiState.value.settings
+        if (!kokoroTtsService.isPackReady(s.selectedVoicePackId)) {
+            _uiState.update { it.copy(errorBanner = "Download a Kokoro voice pack first to pre-generate Reflex audio.") }
+            return
+        }
+        reflexAudioCache.startBackgroundWarmup(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed)
+    }
+
+    // ESP32 actuator hook (safe no-op when disabled or disconnected)
+    fun pushActuatorPose(pose: AvatarPose, expression: RobotExpression) {
+        headActuator.maybeSendPose(pose, expression)
+    }
+
+    fun testActuatorCenter() {
+        val ok = headActuator.center()
+        if (!ok) {
+            _uiState.update { it.copy(errorBanner = headActuator.statusText) }
+        }
+    }
 
     // LLM Model Manager actions
     fun selectLocalModel(modelId: String) {
@@ -313,6 +476,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 errorBanner = null,
             )
         }
+        lastSpokenText = phrase
         speechController.previewVoice(s.selectedVoicePackId, voice.id, s.speechSpeed, phrase)
     }
 
@@ -320,9 +484,13 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppForegrounded() {
         localLlmService.onAppForegrounded()
         kokoroTtsService.onAppForegrounded()
+        if (robotMode) {
+            prewarmForRobotMode()
+        }
     }
 
     fun onAppBackgrounded() {
+        reflexAudioCache.pauseWarmup()
         stopAllAudio()
         localLlmService.onAppBackgrounded()
         kokoroTtsService.onAppBackgrounded()
@@ -330,11 +498,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onTrimMemory(level: Int) {
+        reflexAudioCache.pauseWarmup()
         localLlmService.onTrimMemory(level)
         kokoroTtsService.onTrimMemory(level)
     }
 
-    /** Called on the Choreographer 60 FPS loop by TessFilamentRenderer. */
+    /** Called on the Choreographer 60 FPS loop by TessFilamentRenderer or 30 FPS by RobotFaceScreen. */
     fun stepAnimationFrame(dtSec: Float): AvatarPose {
         val playbackSec = speechController.currentPlaybackTimeSec()
         return animationController.update(
@@ -352,6 +521,29 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         if (robotMode == enabled) return
         stopAllAudio()
         robotMode = enabled
+        cpuCoordinator.setRobotHeadlessMode(enabled)
+        if (enabled) {
+            initiative.reset(SystemClock.elapsedRealtime())
+            _uiState.update { it.copy(robotExpression = idleRobotExpr()) }
+            prewarmForRobotMode()
+        } else {
+            reflexAudioCache.pauseWarmup()
+            _uiState.update { it.copy(robotExpression = RobotExpression.NEUTRAL) }
+        }
+    }
+
+    private fun prewarmForRobotMode() {
+        val s = _uiState.value.settings
+        if (!deviceProfile.supportsAggressivePrewarm) return
+        if (localLlmService.isModelReady(s.selectedModelId)) {
+            localLlmService.prewarmModel(s.selectedModelId, s.contextSize)
+        }
+        if (kokoroTtsService.isPackReady(s.selectedVoicePackId)) {
+            kokoroTtsService.prewarmPack(s.selectedVoicePackId, s.selectedVoiceId)
+            if (s.reflexModeEnabled) {
+                reflexAudioCache.startBackgroundWarmup(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed)
+            }
+        }
     }
 
     private fun disarmRobot() {
@@ -362,8 +554,14 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         robotArmedUntil = 0L
         robotFollowUpUntil = 0L
         robotUnsolicitedSpeech = false
-        _uiState.update { it.copy(robotArmed = false, robotWaitingForWake = false,
-            robotCompanion = false, robotPresence = false) }
+        _uiState.update {
+            it.copy(
+                robotArmed = false,
+                robotWaitingForWake = false,
+                robotCompanion = false,
+                robotPresence = false,
+            )
+        }
     }
 
     fun toggleRobotArm() {
@@ -374,6 +572,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         }
         stopAllAudio()
         initiative.reset(SystemClock.elapsedRealtime())
+        echoGuard.reset()
         robotArmedUntil = SystemClock.elapsedRealtime() + 10 * 60_000L
         robotExpiryJob = viewModelScope.launch {
             delay(10 * 60_000L)
@@ -383,35 +582,42 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(statusText = "Wake session ended · tap Arm") }
             }
         }
-        _uiState.update { it.copy(robotArmed = true, robotWaitingForWake = true) }
+        _uiState.update { it.copy(robotArmed = true, robotWaitingForWake = true, robotExpression = RobotExpression.LISTENING) }
         startListening()
     }
 
     private fun scheduleRobotListen() {
         robotRetryJob?.cancel()
         if (!robotMode || !_uiState.value.robotArmed) return
+        val now = SystemClock.elapsedRealtime()
+        val delayMs = echoGuard.recommendedMicReopenDelayMs(now, baseDelayMs = 620L)
         robotRetryJob = viewModelScope.launch {
-            delay(850L)
+            delay(delayMs)
             if (!robotMode || !_uiState.value.robotArmed ||
-                _uiState.value.phase != ConversationPhase.IDLE || _uiState.value.robotLookRequest != 0L) return@launch
+                _uiState.value.phase != ConversationPhase.IDLE || _uiState.value.robotLookRequest != 0L
+            ) return@launch
             robotRetryJob = null
-            if (SystemClock.elapsedRealtime() >= robotArmedUntil) {
+            val tickNow = SystemClock.elapsedRealtime()
+            if (tickNow >= robotArmedUntil) {
                 disarmRobot()
                 _uiState.update { it.copy(statusText = "Wake session ended · tap Arm") }
             } else {
-                val now = SystemClock.elapsedRealtime()
                 val state = _uiState.value
-                if (now >= robotFollowUpUntil && state.robotCompanion && state.settings.speakReplies) {
-                    if (state.robotPresence && initiative.shouldScan(now, localHour())) {
+                val s = state.settings
+                if (tickNow >= robotFollowUpUntil && state.robotCompanion && s.speakReplies && s.spontaneityLevel > 0f) {
+                    if (state.robotPresence && initiative.shouldScan(tickNow, localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd)) {
                         requestRobotLook(ambient = true)
                         return@launch
                     }
-                    val remark = initiative.idle(now, localHour())
+                    val remark = initiative.idle(tickNow, localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd, s.spontaneityLevel)
                     if (remark != null) {
-                        speakRobotLine(remark, Emotion.PLAYFUL, unsolicited = true)
+                        val boreExpr = RobotExpression.BOREDOM
+                        speakRobotLine(remark, Emotion.PLAYFUL, unsolicited = true, expression = boreExpr)
                         return@launch
                     }
                 }
+                val idleExpr = idleRobotExpr()
+                _uiState.update { it.copy(robotExpression = idleExpr) }
                 startListening()
             }
         }
@@ -450,27 +656,37 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             stopAllAudio()
         } else {
             robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+            initiative.activity(SystemClock.elapsedRealtime())
+            _uiState.update { it.copy(robotExpression = RobotExpression.LISTENING) }
             startListening()
         }
     }
 
     private fun handleRobotTranscript(transcript: String) {
         val armed = _uiState.value.robotArmed
-        if (armed && SystemClock.elapsedRealtime() >= robotArmedUntil) {
+        val now = SystemClock.elapsedRealtime()
+        if (armed && now >= robotArmedUntil) {
             stopAllAudio()
             return
         }
-        val now = SystemClock.elapsedRealtime()
         initiative.activity(now)
+        val s = _uiState.value.settings
         // A leading Alexa wake word belongs to that device, not our conversation.
         if (armed && _uiState.value.robotCompanion && RobotCommands.isRivalAddress(transcript)) {
             robotFollowUpUntil = 0L
-            val remark = initiative.rivalry(transcript, now, localHour())
-            if (remark != null && _uiState.value.settings.speakReplies) {
-                speakRobotLine(remark, Emotion.PLAYFUL, unsolicited = true)
+            val canReact = echoGuard.allowRivalReaction(now)
+            val quipEntry = if (canReact) reflexSelector.pickRivalQuip() else null
+            val remark = if (canReact) {
+                initiative.rivalry(transcript, now, localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd)
+                    ?.let { quipEntry?.text ?: it }
+            } else {
+                null
+            }
+            if (remark != null && s.speakReplies) {
+                speakReflexOrLine(quipEntry, remark, unsolicited = true)
             } else {
                 animationController.phase = ConversationPhase.IDLE
-                _uiState.update { it.copy(phase = ConversationPhase.IDLE, robotWaitingForWake = true) }
+                _uiState.update { it.copy(phase = ConversationPhase.IDLE, robotWaitingForWake = true, robotExpression = RobotExpression.EYE_ROLL) }
                 scheduleRobotListen()
             }
             return
@@ -488,7 +704,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (addressed.isEmpty()) {
-            speakRobotLine("Yep? I'm listening.", Emotion.PLAYFUL)
+            val wake = reflexSelector.select(com.talkingtess.avatar.robot.ReflexCategory.WAKE_ACK, s)
+            speakReflexOrLine(wake, wake.text, unsolicited = false)
             return
         }
         if (RobotCommands.isLook(addressed)) {
@@ -512,42 +729,116 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         animationController.phase = ConversationPhase.THINKING
         animationController.setEmotionState(Emotion.CURIOUS, 1f)
         val id = ++nextLookId
-        _uiState.update { it.copy(robotLookRequest = id, robotAmbientLook = ambient, phase = ConversationPhase.THINKING,
-            statusText = "Camera on · looking", emotion = Emotion.CURIOUS, errorBanner = null, micLevel = 0f) }
+        _uiState.update {
+            it.copy(
+                robotLookRequest = id,
+                robotAmbientLook = ambient,
+                phase = ConversationPhase.THINKING,
+                statusText = "Camera on · looking",
+                emotion = Emotion.CURIOUS,
+                robotExpression = RobotExpression.THINKING,
+                errorBanner = null,
+                micLevel = 0f,
+            )
+        }
     }
 
     fun completeRobotLook(id: Long, message: String) {
         if (!robotMode || _uiState.value.robotLookRequest != id || id == 0L) return
         if (_uiState.value.robotAmbientLook) return
         _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false) }
-        speakRobotLine(message, Emotion.CURIOUS)
+        speakRobotLine(message, Emotion.CURIOUS, expression = RobotExpression.SURPRISE)
     }
 
     fun completeRobotPresence(id: Long, labels: List<String>?) {
         val state = _uiState.value
+        val s = state.settings
         if (!robotMode || id == 0L || id != state.robotLookRequest || !state.robotAmbientLook) return
         animationController.phase = ConversationPhase.IDLE
-        _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false,
-            phase = ConversationPhase.IDLE, statusText = "Live · Ready",
-            robotPresence = labels != null && it.robotPresence,
-            errorBanner = if (labels == null) "Presence checks paused · check camera permission" else it.errorBanner) }
+        _uiState.update {
+            it.copy(
+                robotLookRequest = 0L,
+                robotAmbientLook = false,
+                phase = ConversationPhase.IDLE,
+                statusText = "Live · Ready",
+                robotPresence = labels != null && it.robotPresence,
+                errorBanner = if (labels == null) "Presence checks paused · check camera permission" else it.errorBanner,
+            )
+        }
         val remark = if (labels != null && state.robotArmed && state.robotCompanion && state.robotPresence)
-            initiative.presence(labels, SystemClock.elapsedRealtime(), localHour()) else null
-        if (remark != null) speakRobotLine(remark, Emotion.SURPRISED, unsolicited = true)
+            initiative.presence(labels, SystemClock.elapsedRealtime(), localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) else null
+        if (remark != null) speakRobotLine(remark, Emotion.SURPRISED, unsolicited = true, expression = RobotExpression.SURPRISE)
         else scheduleRobotListen()
     }
 
-    private fun speakRobotLine(text: String, emotion: Emotion, unsolicited: Boolean = false) {
+    private fun speakReflexOrLine(entry: ReflexEntry?, text: String, unsolicited: Boolean) {
+        val turnId = latencyTracker.beginTurn(ResponseTier.REFLEX, sourceLabel = "Reflex Cache")
+        val s = _uiState.value.settings
+        val expr = entry?.expression ?: RobotExpression.AMUSEMENT
+        val emo = entry?.emotion ?: Emotion.PLAYFUL
         robotRetryJob?.cancel()
         robotRetryJob = null
         speechController.stopListening()
         robotUnsolicitedSpeech = unsolicited
+        animationController.setEmotionState(emo, 1f)
+        animationController.phase = if (s.speakReplies) ConversationPhase.SPEAKING else ConversationPhase.IDLE
+        latencyTracker.markFacialReaction(turnId)
+        lastSpokenText = text
+        _uiState.update {
+            it.copy(
+                emotion = emo,
+                robotExpression = expr,
+                phase = if (s.speakReplies) ConversationPhase.THINKING else ConversationPhase.IDLE,
+                robotWaitingForWake = false,
+                captionSpeaker = "Tess",
+                captionText = text,
+                statusText = if (s.speakReplies) "Speaking…" else "Live · Ready",
+            )
+        }
+        if (!s.speakReplies) {
+            robotFollowUpUntil = if (unsolicited) 0L else SystemClock.elapsedRealtime() + 45_000L
+            robotUnsolicitedSpeech = false
+            scheduleRobotListen()
+            return
+        }
+        val cached = entry?.let {
+            reflexAudioCache.load(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed, it)
+        }
+        if (cached != null) {
+            latencyTracker.updateTurnRouting(turnId, ResponseTier.REFLEX, "Reflex Cache", cacheHit = true)
+            speechController.playSynthesizedDirect(cached, turnId)
+        } else {
+            latencyTracker.updateTurnRouting(turnId, ResponseTier.REFLEX, "Reflex Live TTS", cacheHit = false)
+            speechController.speak(text)
+        }
+    }
+
+    private fun speakRobotLine(
+        text: String,
+        emotion: Emotion,
+        unsolicited: Boolean = false,
+        expression: RobotExpression = RobotExpression.SPEAKING,
+    ) {
+        robotRetryJob?.cancel()
+        robotRetryJob = null
+        speechController.stopListening()
+        robotUnsolicitedSpeech = unsolicited
+        lastSpokenText = text
         val audible = _uiState.value.settings.speakReplies
         val phase = if (audible) ConversationPhase.THINKING else ConversationPhase.IDLE
         animationController.setEmotionState(emotion, 1f)
         animationController.phase = phase
-        _uiState.update { it.copy(emotion = emotion, phase = phase, robotWaitingForWake = false,
-            captionSpeaker = "Tess", captionText = text, statusText = if (audible) "Preparing voice…" else "Live · Ready") }
+        _uiState.update {
+            it.copy(
+                emotion = emotion,
+                robotExpression = expression,
+                phase = phase,
+                robotWaitingForWake = false,
+                captionSpeaker = "Tess",
+                captionText = text,
+                statusText = if (audible) "Preparing voice…" else "Live · Ready",
+            )
+        }
         if (audible) {
             speechController.speak(text)
         } else {
@@ -585,6 +876,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 phase = ConversationPhase.LISTENING,
                 emotion = Emotion.WARM,
+                robotExpression = RobotExpression.LISTENING,
                 statusText = "Listening…",
                 robotWaitingForWake = robotMode && it.robotArmed && SystemClock.elapsedRealtime() >= robotFollowUpUntil,
                 errorBanner = null,
@@ -607,6 +899,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 phase = ConversationPhase.IDLE,
                 statusText = "Live · Ready",
                 micLevel = 0f,
+                robotExpression = if (robotMode) idleRobotExpr() else RobotExpression.NEUTRAL,
             )
         }
     }
@@ -622,27 +915,92 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         speechController.stopListening()
         speechController.stopSpeaking()
 
+        val currentSettings = _uiState.value.settings
+        val decision = tierCoordinator.route(text, currentSettings)
+        val turnId = latencyTracker.beginTurn(decision.tier)
+
+        // Immediate facial reaction independent of LLM completion!
         animationController.phase = ConversationPhase.THINKING
-        animationController.setEmotionState(Emotion.THOUGHTFUL, 0.9f)
+        val initialEmotion = decision.reflexEntry?.emotion ?: when (decision.immediateExpression) {
+            RobotExpression.AMUSEMENT -> Emotion.HAPPY
+            RobotExpression.SURPRISE -> Emotion.SURPRISED
+            RobotExpression.SKEPTICISM, RobotExpression.EYE_ROLL, RobotExpression.BOREDOM -> Emotion.PLAYFUL
+            else -> Emotion.THOUGHTFUL
+        }
+        animationController.setEmotionState(initialEmotion, 0.95f)
+        latencyTracker.markFacialReaction(turnId)
+
+        // Tier 1: Reflex fast path (cached PCM -> 200-500 ms target E2E)
+        val reflex = decision.reflexEntry
+        if (decision.tier == ResponseTier.REFLEX && reflex != null) {
+            memoryStore.appendTurn(text, reflex.text)
+            lastSpokenText = reflex.text
+            val cached = reflexAudioCache.load(
+                currentSettings.selectedVoicePackId,
+                currentSettings.selectedVoiceId,
+                currentSettings.speechSpeed,
+                reflex,
+            )
+            _uiState.update {
+                it.copy(
+                    phase = if (currentSettings.speakReplies) ConversationPhase.THINKING else ConversationPhase.IDLE,
+                    emotion = reflex.emotion,
+                    robotExpression = reflex.expression,
+                    captionSpeaker = "Tess",
+                    captionText = reflex.text,
+                    sourceLabel = if (cached != null) "Reflex Cache" else "Reflex",
+                    history = memoryStore.recentHistory(30),
+                    errorBanner = null,
+                )
+            }
+            if (!currentSettings.speakReplies) {
+                if (robotMode && _uiState.value.robotArmed) {
+                    robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+                    scheduleRobotListen()
+                }
+                return
+            }
+            if (cached != null) {
+                latencyTracker.updateTurnRouting(turnId, ResponseTier.REFLEX, "Reflex Cache", cacheHit = true)
+                speechController.playSynthesizedDirect(cached, turnId)
+            } else {
+                latencyTracker.updateTurnRouting(turnId, ResponseTier.REFLEX, "Reflex Live TTS", cacheHit = false)
+                speechController.speak(reflex.text)
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 phase = ConversationPhase.THINKING,
-                emotion = Emotion.THOUGHTFUL,
-                statusText = "Thinking…",
+                emotion = initialEmotion,
+                robotExpression = decision.immediateExpression,
+                statusText = if (decision.tier == ResponseTier.DEEP_THINKING) "Thinking deeply…" else "Thinking…",
                 captionSpeaker = "You",
                 captionText = text,
                 errorBanner = null,
             )
         }
 
-        val currentSettings = _uiState.value.settings
         val useStreamingSpeech = currentSettings.speakReplies &&
             !(currentSettings.preferBackendVoice &&
                 (currentSettings.backendMode == BackendMode.TALKINGTESS_GATEWAY ||
                     (currentSettings.backendMode == BackendMode.AUTO_SMART && !localLlmService.isModelReady(currentSettings.selectedModelId))))
 
         if (useStreamingSpeech) {
-            speechController.beginStreamSpeech()
+            speechController.beginStreamSpeech(turnId)
+            // Tier 3: Optional cached verbal acknowledgment while deep reasoning runs
+            decision.thinkingFiller?.let { filler ->
+                val cachedFiller = reflexAudioCache.load(
+                    currentSettings.selectedVoicePackId,
+                    currentSettings.selectedVoiceId,
+                    currentSettings.speechSpeed,
+                    filler,
+                )
+                if (cachedFiller != null) {
+                    speechController.enqueuePreSynthesizedSpeech(cachedFiller, turnId)
+                }
+            }
         }
 
         activeReplyJob = viewModelScope.launch {
@@ -666,16 +1024,28 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                             speechController.enqueueSpeechSentence(sentence)
                         }
                     },
+                    maxTokensOverride = decision.maxTokens,
+                    historyLimitOverride = decision.historyLimit,
+                    eagerFirstClause = decision.eagerFirstClause,
+                    turnId = turnId,
                 )
             }.onSuccess { reply ->
+                lastSpokenText = reply.text
                 if (reply.shouldLaugh) {
                     animationController.triggerLaugh(2.2f)
                 } else {
                     animationController.setEmotionState(reply.emotion, 1.0f)
                 }
+                val finalRobotExpr = when (reply.emotion) {
+                    Emotion.LAUGHING, Emotion.HAPPY -> RobotExpression.AMUSEMENT
+                    Emotion.SURPRISED -> RobotExpression.SURPRISE
+                    Emotion.PLAYFUL -> RobotExpression.SKEPTICISM
+                    else -> RobotExpression.SPEAKING
+                }
                 _uiState.update {
                     it.copy(
                         emotion = reply.emotion,
+                        robotExpression = if (robotMode) finalRobotExpr else it.robotExpression,
                         captionSpeaker = "Tess",
                         captionText = reply.text,
                         sourceLabel = reply.sourceLabel,
@@ -708,6 +1078,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         phase = ConversationPhase.IDLE,
                         emotion = Emotion.EMPATHETIC,
+                        robotExpression = if (robotMode) RobotExpression.SKEPTICISM else it.robotExpression,
                         statusText = "Live · Ready",
                         errorBanner = err.message ?: "Could not generate response",
                     )
@@ -736,6 +1107,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 captionText = sample,
             )
         }
+        lastSpokenText = sample
         speechController.speak(sample)
     }
 
@@ -769,8 +1141,14 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         brain.clearReachabilityCache()
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
+        headActuator.enabled = updated.esp32HeadEnabled
         localLlmService.syncCatalogStatus(updated.selectedModelId)
         kokoroTtsService.syncCatalogStatus(updated.selectedVoicePackId, updated.selectedVoiceId)
+        reflexAudioCache.refreshProgress(
+            updated.selectedVoicePackId,
+            updated.selectedVoiceId,
+            updated.speechSpeed,
+        )
         _uiState.update {
             it.copy(
                 settings = updated,
@@ -798,13 +1176,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        robotRetryJob?.cancel()
-        robotExpiryJob?.cancel()
-        activeReplyJob?.cancel()
-        downloadManager.shutdown()
-        voiceDownloadManager.shutdown()
+        reflexAudioCache.pauseWarmup()
+        headActuator.disconnect()
+        speechController.release()
         localLlmService.release()
         kokoroTtsService.release()
-        speechController.release()
     }
 }
