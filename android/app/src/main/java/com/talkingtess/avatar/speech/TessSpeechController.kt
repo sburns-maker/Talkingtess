@@ -503,6 +503,7 @@ class TessSpeechController(
                 vadTracker.reset()
                 latencyTracker?.resetPendingSpeech()
                 offlineListener.start(
+                    continuousIdle = localOnly,
                     onReady = {
                         isListening = true
                         TessDiagnostics.record("MIC-OFFLINE", "Zipformer ready (16kHz, CPU)")
