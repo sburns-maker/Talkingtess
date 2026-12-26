@@ -14,6 +14,7 @@ import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,12 +30,21 @@ import com.talkingtess.avatar.ui.RobotFaceScreen
 class MainActivity : ComponentActivity() {
     private val viewModel: TessViewModel by viewModels()
 
+    private var pendingRobotArm = false
+    private var pendingRobotTalk = false
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            viewModel.toggleListening()
+            when {
+                pendingRobotArm -> viewModel.toggleRobotArm()
+                pendingRobotTalk -> viewModel.robotTalk()
+                else -> viewModel.toggleListening()
+            }
         }
+        pendingRobotArm = false
+        pendingRobotTalk = false
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,12 +66,21 @@ class MainActivity : ComponentActivity() {
                     prefs.edit().putBoolean("robot_mode", enabled).apply()
                     robotMode = enabled
                 }
+                DisposableEffect(robotMode) {
+                    viewModel.setRobotMode(robotMode)
+                    onDispose { viewModel.setRobotMode(false) }
+                }
                 val talk: () -> Unit = {
                     val hasMic = ContextCompat.checkSelfPermission(
                         this, Manifest.permission.RECORD_AUDIO,
                     ) == PackageManager.PERMISSION_GRANTED
-                    if (hasMic) viewModel.toggleListening()
-                    else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    if (hasMic) {
+                        if (robotMode) viewModel.robotTalk() else viewModel.toggleListening()
+                    } else {
+                        pendingRobotTalk = robotMode
+                        pendingRobotArm = false
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
                 }
                 SideEffect {
                     val desired = if (robotMode) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -82,6 +101,15 @@ class MainActivity : ComponentActivity() {
                     RobotFaceScreen(
                         viewModel = viewModel,
                         onTalk = talk,
+                        onArm = {
+                            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                viewModel.toggleRobotArm()
+                            } else {
+                                pendingRobotArm = true
+                                pendingRobotTalk = false
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
                         onExit = { switchMode(false) },
                     )
                 } else {

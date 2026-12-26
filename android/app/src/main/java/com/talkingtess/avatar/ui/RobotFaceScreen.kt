@@ -1,5 +1,17 @@
 package com.talkingtess.avatar.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.view.Surface
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import com.talkingtess.avatar.robot.RobotVision
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,15 +45,51 @@ private val FaceCyan = Color(0xFF64F2DE)
 private val FaceIce = Color(0xFFC7FFF6)
 private val FaceDark = Color(0xFF071019)
 
-/** Mini Tess's screen. No Filament surface, extra models, or network requests. */
+/** Mini Tess's lightweight screen; vision runs only on explicit request. */
 @Composable
 fun RobotFaceScreen(
     viewModel: TessViewModel,
     onTalk: () -> Unit,
+    onArm: () -> Unit,
     onExit: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsState()
     val latestPhase by rememberUpdatedState(state.phase)
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    var frontCamera by remember { mutableStateOf(true) }
+    val cameraGranted = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        // Request permission separately from capture so backgrounding the permission dialog never silently captures.
+        if (granted) viewModel.dismissError()
+    }
+    val look: () -> Unit = {
+        if (cameraGranted()) viewModel.requestRobotLook()
+        else cameraPermission.launch(Manifest.permission.CAMERA)
+    }
+
+    LaunchedEffect(state.robotLookRequest) {
+        val id = state.robotLookRequest
+        if (id == 0L) return@LaunchedEffect
+        if (!cameraGranted()) {
+            viewModel.completeRobotLook(id, "No camera permission yet. Tap Look to enable it, then ask me again.")
+            return@LaunchedEffect
+        }
+        val reply = try {
+            @Suppress("DEPRECATION")
+            val rotation = (context as? Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+            RobotVision.look(context, owner, frontCamera, rotation)
+        } catch (e: TimeoutCancellationException) {
+            "My camera took too long. Try again."
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "I couldn't get a clear camera view. Check the camera and try again."
+        }
+        viewModel.completeRobotLook(id, reply)
+    }
     var face by remember { mutableStateOf(RobotFacePose()) }
     var elapsed by remember { mutableStateOf(0f) }
 
@@ -64,11 +112,15 @@ fun RobotFaceScreen(
     }
 
     val busy = state.phase == ConversationPhase.SPEAKING || state.phase == ConversationPhase.THINKING
-    val phaseLabel = when (state.phase) {
-        ConversationPhase.IDLE -> "Ready"
+    val phaseLabel = when {
+        state.robotLookRequest != 0L -> "Camera on · looking"
+        state.robotArmed && state.robotWaitingForWake && state.phase == ConversationPhase.LISTENING -> "Mic on · Hey Tess"
+        else -> when (state.phase) {
+        ConversationPhase.IDLE -> if (state.statusText.startsWith("Wake session ended")) "Tap Arm to resume" else if (state.robotArmed) "Armed" else "Ready"
         ConversationPhase.LISTENING -> "Listening"
         ConversationPhase.THINKING -> "Thinking"
         ConversationPhase.SPEAKING -> "Speaking"
+        }
     }
     val accent = when (state.phase) {
         ConversationPhase.LISTENING -> Color(0xFFA8FDC2)
@@ -172,7 +224,7 @@ fun RobotFaceScreen(
         if (state.errorBanner != null) {
             Text(state.errorBanner.orEmpty(), color = Color(0xFFFFB4AB), maxLines = 1,
                 overflow = TextOverflow.Ellipsis, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
-        } else if (state.settings.showCaptions && state.phase != ConversationPhase.IDLE) {
+        } else if (state.settings.showCaptions && state.phase != ConversationPhase.IDLE && !state.robotWaitingForWake && state.robotLookRequest == 0L) {
             Text(state.captionText, color = FaceIce.copy(alpha = 0.72f), maxLines = 1,
                 overflow = TextOverflow.Ellipsis, fontSize = 12.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
         }
@@ -182,22 +234,19 @@ fun RobotFaceScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            OutlinedButton(onClick = {
-                val current = viewModel.uiState.value.settings
-                viewModel.updateSettings(current.copy(handsFreeLoop = !current.handsFreeLoop))
-            }) { Text(if (state.settings.handsFreeLoop) "Hands-free on" else "Hands-free off") }
+            OutlinedButton(onClick = onArm) { Text(if (state.robotArmed) "Disarm" else "Arm mic") }
+            OutlinedButton(onClick = look, enabled = state.robotLookRequest == 0L) { Text("Look") }
+            TextButton(onClick = { frontCamera = !frontCamera }, enabled = state.robotLookRequest == 0L) { Text(if (frontCamera) "Front" else "Rear") }
 
             Button(onClick = onTalk) {
                 Text(when {
+                    state.robotLookRequest != 0L -> "Stop camera"
                     state.phase == ConversationPhase.LISTENING -> "Stop mic"
                     busy -> "Interrupt & talk"
                     else -> "Talk"
                 })
             }
             OutlinedButton(onClick = {
-                // Explicit stop also disarms continuous listening.
-                val current = viewModel.uiState.value.settings
-                viewModel.updateSettings(current.copy(handsFreeLoop = false))
                 viewModel.stopAllAudio()
             }) { Text("Stop") }
         }

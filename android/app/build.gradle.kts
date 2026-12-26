@@ -23,8 +23,8 @@ android {
         applicationId = "com.talkingtess.avatar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20400
-        versionName = "2.4.0"
+        versionCode = 20500
+        versionName = "2.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -173,6 +173,11 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+
+    // On-demand, local camera scene labels (no image upload).
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
 
     // Networking & Async Coroutines (Local Ollama / TalkingTess Gateway / OpenAI-compatible)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

@@ -9,6 +9,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
@@ -393,32 +394,40 @@ class TessSpeechController(
         runCatching { am.abandonAudioFocusRequest(req) }
     }
 
-    fun startListening() {
-        mainHandler.post {
+    fun startListening(localOnly: Boolean = false) {
+        val action = Runnable {
             try {
-                startListeningInternal()
+                startListeningInternal(localOnly)
             } catch (t: Throwable) {
+                destroyRecognizer()
                 isListening = false
                 onListeningRms(0f)
                 TessDiagnostics.record("MIC-ERR", "SpeechRecognizer threw: ${t.javaClass.simpleName}: ${t.message}")
                 onListeningStopped("Microphone recognition unavailable — you can still type messages.")
             }
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
 
-    private fun startListeningInternal() {
+    private fun startListeningInternal(localOnly: Boolean) {
         stopSpeakingNow()
-        val available = runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+        val available = runCatching {
+            if (localOnly) Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+            else SpeechRecognizer.isRecognitionAvailable(appContext)
+        }.getOrDefault(false)
         if (!available) {
             TessDiagnostics.record("MIC-WARN", "isRecognitionAvailable=false")
-            onListeningStopped("On-device speech recognition is unavailable on this device")
+            onListeningStopped(if (localOnly) "Offline recognition unavailable. Install an offline speech pack or use Talk." else "Speech recognition unavailable.")
             return
         }
         destroyRecognizer()
-        val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+        val sr = if (localOnly && Build.VERSION.SDK_INT >= 31)
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+        else SpeechRecognizer.createSpeechRecognizer(appContext)
         speechRecognizer = sr
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                if (speechRecognizer !== sr) return
                 isListening = true
                 TessDiagnostics.record("MIC", "Ready for speech")
             }
@@ -426,6 +435,7 @@ class TessSpeechController(
             override fun onBeginningOfSpeech() = Unit
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (speechRecognizer !== sr) return
                 val norm = ((rmsdB + 2f) / 11f).coerceIn(0f, 1f)
                 onListeningRms(norm)
             }
@@ -433,10 +443,12 @@ class TessSpeechController(
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
             override fun onEndOfSpeech() {
+                if (speechRecognizer !== sr) return
                 onListeningRms(0f)
             }
 
             override fun onError(error: Int) {
+                if (speechRecognizer !== sr) return
                 isListening = false
                 onListeningRms(0f)
                 TessDiagnostics.record("MIC", "onError code=$error")
@@ -457,6 +469,7 @@ class TessSpeechController(
             }
 
             override fun onResults(results: Bundle?) {
+                if (speechRecognizer !== sr) return
                 isListening = false
                 onListeningRms(0f)
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -470,6 +483,7 @@ class TessSpeechController(
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (speechRecognizer !== sr) return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -486,19 +500,20 @@ class TessSpeechController(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.US.toLanguageTag())
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, !localOnly)
+            if (localOnly) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
         sr.startListening(intent)
     }
 
     fun stopListening() {
-        mainHandler.post {
+        val action = Runnable {
             isListening = false
             onListeningRms(0f)
-            runCatching { speechRecognizer?.stopListening() }
             destroyRecognizer()
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
 
     /**
@@ -1170,11 +1185,10 @@ class TessSpeechController(
     }
 
     private fun destroyRecognizer() {
-        runCatching {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
-        }
+        val previous = speechRecognizer
         speechRecognizer = null
+        runCatching { previous?.cancel() }
+        runCatching { previous?.destroy() }
     }
 
     fun release() {

@@ -1,6 +1,9 @@
 package com.talkingtess.avatar
 
 import android.app.Application
+import android.os.SystemClock
+import com.talkingtess.avatar.robot.RobotCommands
+import kotlinx.coroutines.delay
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.talkingtess.avatar.ai.BackendHealth
@@ -57,6 +60,9 @@ data class CallUiState(
     val healthResult: BackendHealth? = null,
     val isTestingConnection: Boolean = false,
     val errorBanner: String? = null,
+    val robotArmed: Boolean = false,
+    val robotWaitingForWake: Boolean = false,
+    val robotLookRequest: Long = 0L,
 )
 
 class TessViewModel(application: Application) : AndroidViewModel(application) {
@@ -87,6 +93,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private var liveMicLevel: Float = 0f
 
     private var activeReplyJob: Job? = null
+    private var robotMode = false
+    private var robotArmedUntil = 0L
+    private var robotFollowUpUntil = 0L
+    private var robotRetryJob: Job? = null
+    private var robotExpiryJob: Job? = null
+    private var nextLookId = 0L
 
     val speechController = TessSpeechController(
         context = application,
@@ -96,7 +108,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(micLevel = rms) }
         },
         onPartialTranscript = { partial ->
-            _uiState.update {
+            if (!robotMode || !_uiState.value.robotArmed) _uiState.update {
                 it.copy(
                     partialTranscript = partial,
                     captionSpeaker = "You",
@@ -104,7 +116,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val hint = EmotionClassifier.inferEmotion(partial)
-            if (hint == Emotion.EMPATHETIC || hint == Emotion.LAUGHING || hint == Emotion.CURIOUS) {
+            if ((!robotMode || !_uiState.value.robotArmed) && (hint == Emotion.EMPATHETIC || hint == Emotion.LAUGHING || hint == Emotion.CURIOUS)) {
                 animationController.setEmotionState(hint, 0.7f)
                 _uiState.update { it.copy(emotion = hint) }
             }
@@ -112,7 +124,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         onFinalTranscript = { transcript ->
             liveMicLevel = 0f
             _uiState.update { it.copy(partialTranscript = "", micLevel = 0f) }
-            sendMessage(transcript)
+            if (robotMode) {
+                if (_uiState.value.phase == ConversationPhase.LISTENING) handleRobotTranscript(transcript)
+            } else sendMessage(transcript)
         },
         onListeningStopped = { errorMsg ->
             liveMicLevel = 0f
@@ -124,6 +138,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     statusText = "Live · Ready",
                     errorBanner = errorMsg,
                 )
+            }
+            if (robotMode && _uiState.value.robotArmed) {
+                if (errorMsg == null) scheduleRobotListen() else disarmRobot()
             }
         },
         onSpeakingStarted = {
@@ -143,7 +160,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     statusText = "Live · Ready",
                 )
             }
-            if (_uiState.value.settings.handsFreeLoop) {
+            if (robotMode) {
+                if (_uiState.value.robotArmed) {
+                    robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+                    scheduleRobotListen()
+                }
+            } else if (_uiState.value.settings.handsFreeLoop) {
                 startListening()
             }
         },
@@ -315,6 +337,132 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(fps = fps) }
     }
 
+    fun setRobotMode(enabled: Boolean) {
+        if (robotMode == enabled) return
+        stopAllAudio()
+        robotMode = enabled
+    }
+
+    private fun disarmRobot() {
+        robotRetryJob?.cancel()
+        robotRetryJob = null
+        robotExpiryJob?.cancel()
+        robotExpiryJob = null
+        robotArmedUntil = 0L
+        robotFollowUpUntil = 0L
+        _uiState.update { it.copy(robotArmed = false, robotWaitingForWake = false) }
+    }
+
+    fun toggleRobotArm() {
+        if (!robotMode) return
+        if (_uiState.value.robotArmed) {
+            stopAllAudio()
+            return
+        }
+        stopAllAudio()
+        robotArmedUntil = SystemClock.elapsedRealtime() + 10 * 60_000L
+        robotExpiryJob = viewModelScope.launch {
+            delay(10 * 60_000L)
+            robotExpiryJob = null
+            if (robotMode && _uiState.value.robotArmed) {
+                stopAllAudio()
+                _uiState.update { it.copy(statusText = "Wake session ended · tap Arm") }
+            }
+        }
+        _uiState.update { it.copy(robotArmed = true, robotWaitingForWake = true) }
+        startListening()
+    }
+
+    private fun scheduleRobotListen() {
+        robotRetryJob?.cancel()
+        if (!robotMode || !_uiState.value.robotArmed) return
+        robotRetryJob = viewModelScope.launch {
+            delay(850L)
+            if (!robotMode || !_uiState.value.robotArmed ||
+                _uiState.value.phase != ConversationPhase.IDLE || _uiState.value.robotLookRequest != 0L) return@launch
+            robotRetryJob = null
+            if (SystemClock.elapsedRealtime() >= robotArmedUntil) {
+                disarmRobot()
+                _uiState.update { it.copy(statusText = "Wake session ended · tap Arm") }
+            } else {
+                startListening()
+            }
+        }
+    }
+
+    fun robotTalk() {
+        if (_uiState.value.phase == ConversationPhase.LISTENING || _uiState.value.robotLookRequest != 0L) {
+            stopAllAudio()
+        } else {
+            robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+            startListening()
+        }
+    }
+
+    private fun handleRobotTranscript(transcript: String) {
+        val armed = _uiState.value.robotArmed
+        if (armed && SystemClock.elapsedRealtime() >= robotArmedUntil) {
+            stopAllAudio()
+            return
+        }
+        val addressed = RobotCommands.addressed(transcript, !armed || SystemClock.elapsedRealtime() < robotFollowUpUntil)
+        if (addressed == null) {
+            animationController.phase = ConversationPhase.IDLE
+            _uiState.update { it.copy(phase = ConversationPhase.IDLE, partialTranscript = "", robotWaitingForWake = true) }
+            scheduleRobotListen()
+            return
+        }
+        _uiState.update { it.copy(robotWaitingForWake = false) }
+        if (RobotCommands.isStop(addressed)) {
+            stopAllAudio()
+            return
+        }
+        if (addressed.isEmpty()) {
+            speakRobotLine("Yep? I'm listening.", Emotion.PLAYFUL)
+            return
+        }
+        if (RobotCommands.isLook(addressed)) {
+            requestRobotLook()
+            return
+        }
+        sendMessage(addressed)
+    }
+
+    fun requestRobotLook() {
+        if (!robotMode || _uiState.value.robotLookRequest != 0L) return
+        robotRetryJob?.cancel()
+        robotRetryJob = null
+        activeReplyJob?.cancel()
+        localLlmService.cancelGeneration()
+        kokoroTtsService.cancelSynthesis()
+        speechController.stopListening()
+        speechController.stopSpeaking()
+        animationController.phase = ConversationPhase.THINKING
+        animationController.setEmotionState(Emotion.CURIOUS, 1f)
+        val id = ++nextLookId
+        _uiState.update { it.copy(robotLookRequest = id, phase = ConversationPhase.THINKING,
+            statusText = "Camera on · looking", emotion = Emotion.CURIOUS, errorBanner = null, micLevel = 0f) }
+    }
+
+    fun completeRobotLook(id: Long, message: String) {
+        if (!robotMode || _uiState.value.robotLookRequest != id || id == 0L) return
+        _uiState.update { it.copy(robotLookRequest = 0L) }
+        speakRobotLine(message, Emotion.CURIOUS)
+    }
+
+    private fun speakRobotLine(text: String, emotion: Emotion) {
+        animationController.setEmotionState(emotion, 1f)
+        animationController.phase = ConversationPhase.IDLE
+        _uiState.update { it.copy(emotion = emotion, phase = ConversationPhase.IDLE,
+            captionSpeaker = "Tess", captionText = text, statusText = "Live · Ready") }
+        if (_uiState.value.settings.speakReplies) {
+            speechController.speak(text)
+        } else {
+            robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+            scheduleRobotListen()
+        }
+    }
+
     fun toggleListening() {
         if (_uiState.value.phase == ConversationPhase.LISTENING) {
             speechController.stopListening()
@@ -326,6 +474,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startListening() {
+        robotRetryJob?.cancel()
+        robotRetryJob = null
+        if (robotMode && _uiState.value.robotArmed && SystemClock.elapsedRealtime() >= robotArmedUntil) {
+            disarmRobot()
+            return
+        }
         localLlmService.cancelGeneration()
         kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
@@ -337,13 +491,16 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 phase = ConversationPhase.LISTENING,
                 emotion = Emotion.WARM,
                 statusText = "Listening…",
+                robotWaitingForWake = robotMode && it.robotArmed && SystemClock.elapsedRealtime() >= robotFollowUpUntil,
                 errorBanner = null,
             )
         }
-        speechController.startListening()
+        speechController.startListening(localOnly = robotMode && _uiState.value.robotArmed)
     }
 
     fun stopAllAudio() {
+        disarmRobot()
+        _uiState.update { it.copy(robotLookRequest = 0L) }
         localLlmService.cancelGeneration()
         kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
@@ -438,6 +595,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     animationController.phase = ConversationPhase.IDLE
                     _uiState.update { it.copy(phase = ConversationPhase.IDLE, statusText = "Live · Ready") }
+                    if (robotMode && _uiState.value.robotArmed) {
+                        robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+                        scheduleRobotListen()
+                    }
                 }
             }.onFailure { err ->
                 speechController.stopSpeaking()
@@ -454,6 +615,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                         errorBanner = err.message ?: "Could not generate response",
                     )
                 }
+                if (robotMode) disarmRobot()
             }
         }
     }
@@ -539,6 +701,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        robotRetryJob?.cancel()
+        robotExpiryJob?.cancel()
         activeReplyJob?.cancel()
         downloadManager.shutdown()
         voiceDownloadManager.shutdown()
