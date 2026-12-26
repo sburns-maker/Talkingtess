@@ -148,7 +148,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         neuralTts = kokoroTtsService,
         cpuCoordinator = cpuCoordinator,
         resourceMonitor = resourceMonitor,
-        isLiveSpeechBusy = { _uiState.value.phase != ConversationPhase.IDLE || speechController.isSpeakingNow() },
+        isLiveSpeechBusy = { localLlmService.benchmarkRunning.value || _uiState.value.phase != ConversationPhase.IDLE || speechController.isSpeakingNow() },
     )
 
     private val _uiState = MutableStateFlow(CallUiState())
@@ -313,6 +313,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     init {
         TessDiagnostics.init(application)
         var loadedSettings = memoryStore.loadSettings()
+        if (localLlmService.consumeInterruptedGpuWork() != null) {
+            loadedSettings = loadedSettings.copy(computeBackendMode = com.talkingtess.avatar.llm.ComputeBackendMode.CPU_ONLY, gpuOffloadLayers = 0)
+            memoryStore.saveSettings(loadedSettings)
+        }
         // Auto-heal voice pack selection so downloading Studio FP32 (without INT8) works immediately.
         val healedPackId = kokoroTtsService.findBestReadyPackId(loadedSettings.selectedVoicePackId)
         if (healedPackId != null && healedPackId != loadedSettings.selectedVoicePackId) {
@@ -456,6 +460,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     // Reflex cache warmup
     fun warmReflexCacheNow() {
+        if (localLlmService.benchmarkRunning.value) return
         val s = _uiState.value.settings
         if (!kokoroTtsService.isPackReady(s.selectedVoicePackId)) {
             _uiState.update { it.copy(errorBanner = "Download a Kokoro voice pack first to pre-generate Reflex audio.") }
@@ -464,11 +469,14 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         reflexAudioCache.startBackgroundWarmup(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed)
     }
 
-    // GPU offload benchmark (CPU 0 vs Partial 14 vs Full 99 layers)
-    fun runGpuOffloadBenchmark() {
+    // Single-stage benchmark, explicitly chosen by the user.
+    fun runGpuOffloadBenchmark(gpu: Boolean = false) {
+        if (localLlmService.benchmarkRunning.value) return
         val s = _uiState.value.settings
+        stopAllAudio()
+        reflexAudioCache.pauseWarmup()
         viewModelScope.launch {
-            localLlmService.runGpuOffloadBenchmark(s.selectedModelId, s.contextSize)
+            localLlmService.runGpuOffloadBenchmark(s.selectedModelId, s.contextSize, gpu)
         }
     }
 
@@ -685,6 +693,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun prewarmForRobotMode() {
+        if (localLlmService.benchmarkRunning.value) return
         val s = _uiState.value.settings
         if (!deviceProfile.supportsAggressivePrewarm) return
         if (localLlmService.isModelReady(s.selectedModelId)) {
@@ -692,9 +701,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (kokoroTtsService.isPackReady(s.selectedVoicePackId)) {
             kokoroTtsService.prewarmPack(s.selectedVoicePackId, s.selectedVoiceId)
-            if (s.reflexModeEnabled) {
-                reflexAudioCache.startBackgroundWarmup(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed)
-            }
+            // Cache generation is manual in this hotfix, to give live speech priority.
         }
     }
 
@@ -717,7 +724,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleRobotArm() {
-        if (!robotMode) return
+        if (!robotMode || localLlmService.benchmarkRunning.value) return
         if (_uiState.value.robotArmed) {
             stopAllAudio()
             return
@@ -1011,6 +1018,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startListening() {
+        if (localLlmService.benchmarkRunning.value) return
         robotUnsolicitedSpeech = false
         robotRetryJob?.cancel()
         robotRetryJob = null
@@ -1057,6 +1065,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendMessage(rawText: String) {
+        if (localLlmService.benchmarkRunning.value) return
         val text = rawText.trim()
         if (text.isEmpty()) return
         robotUnsolicitedSpeech = false
@@ -1290,6 +1299,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(updated: CompanionSettings) {
+        if (localLlmService.benchmarkRunning.value) return
+        val old = _uiState.value.settings
+        if (!updated.reflexModeEnabled || old.selectedVoicePackId != updated.selectedVoicePackId ||
+            old.selectedVoiceId != updated.selectedVoiceId || old.speechSpeed != updated.speechSpeed) {
+            reflexAudioCache.pauseWarmup()
+        }
         brain.clearReachabilityCache()
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
