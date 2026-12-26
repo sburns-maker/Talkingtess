@@ -102,6 +102,9 @@ class TessSpeechController(
     }.getOrNull()
 
     private var audioFocusRequest: AudioFocusRequest? = null
+    val offlineListening = OfflineListeningModel(appContext)
+    private val offlineListener = OfflineStreamingListener(offlineListening)
+    private var offlineFailed = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var recognizerRetry: Runnable? = null
     private var recognizerRetryCount = 0
@@ -482,21 +485,74 @@ class TessSpeechController(
         runCatching { am.abandonAudioFocusRequest(req) }
     }
 
+    fun setOfflineListeningEnabled(enabled: Boolean) {
+        offlineFailed = false
+        offlineListening.setEnabled(enabled)
+    }
+
     fun startListening(localOnly: Boolean = false) {
         val action = Runnable {
-            try {
-                recognizerRetry?.let { mainHandler.removeCallbacks(it) }
-                recognizerRetry = null
-                startListeningInternal(localOnly)
-            } catch (t: Throwable) {
+            if (released) return@Runnable
+            recognizerRetry?.let { mainHandler.removeCallbacks(it) }
+            recognizerRetry = null
+            offlineListener.stop()
+            if (offlineListening.state.value.enabled && !offlineFailed) {
+                stopSpeakingNow()
                 destroyRecognizer()
-                isListening = false
-                onListeningRms(0f)
-                TessDiagnostics.record("MIC-ERR", "SpeechRecognizer threw: ${t.javaClass.simpleName}: ${t.message}")
-                onListeningStopped("Microphone recognition unavailable — you can still type messages.")
+                cancelVadPolling()
+                vadTracker.reset()
+                latencyTracker?.resetPendingSpeech()
+                offlineListener.start(
+                    onReady = {
+                        isListening = true
+                        TessDiagnostics.record("MIC-OFFLINE", "Zipformer ready (16kHz, CPU)")
+                    },
+                    onRms = { norm ->
+                        val now = System.nanoTime() / 1_000_000L
+                        if (vadTracker.onRms(norm, now)) latencyTracker?.onVoiceActivityRms(now)
+                        onListeningRms(norm)
+                    },
+                    onPartial = { partial ->
+                        vadTracker.onPartial(partial, System.nanoTime() / 1_000_000L)
+                        onPartialTranscript(partial)
+                    },
+                    onFinal = { transcript ->
+                        isListening = false
+                        onListeningRms(0f)
+                        latencyTracker?.onSpeechEndDetected(System.nanoTime() / 1_000_000L)
+                        TessDiagnostics.record("MIC-OFFLINE", "Endpoint len=${transcript.length}")
+                        if (transcript.isBlank()) onListeningStopped(null)
+                        else onFinalTranscript(transcript)
+                    },
+                    onError = { reason ->
+                        isListening = false
+                        onListeningRms(0f)
+                        offlineFailed = true
+                        TessDiagnostics.record("MIC-OFFLINE", "Fallback: $reason")
+                        onAudioWarning("Offline listener failed; using Android on-device recognition. Toggle the listener off/on to retry.")
+                        // Never silently switch opted-in offline capture to a network recognizer.
+                        startAndroidSafely(true)
+                    },
+                )
+            } else {
+                val requireLocal = localOnly || offlineListening.state.value.enabled
+                offlineListener.afterStopped { startAndroidSafely(requireLocal) }
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
+    }
+
+    private fun startAndroidSafely(localOnly: Boolean) {
+        if (released) return
+        try {
+            startListeningInternal(localOnly)
+        } catch (t: Throwable) {
+            destroyRecognizer()
+            isListening = false
+            onListeningRms(0f)
+            TessDiagnostics.record("MIC-ERR", "SpeechRecognizer threw: ${t.javaClass.simpleName}: ${t.message}")
+            onListeningStopped("Microphone recognition unavailable — you can still type messages.")
+        }
     }
 
     private fun startListeningInternal(localOnly: Boolean) {
@@ -558,7 +614,7 @@ class TessSpeechController(
                         recognizerRetryCount++
                         val retry = Runnable {
                             recognizerRetry = null
-                            if (!released) startListening(localOnly)
+                            if (!released) startAndroidSafely(localOnly)
                         }
                         recognizerRetry = retry
                         mainHandler.postDelayed(retry, 900L * recognizerRetryCount)
@@ -660,6 +716,7 @@ class TessSpeechController(
             recognizerRetry?.let { mainHandler.removeCallbacks(it) }
             recognizerRetry = null
             recognizerRetryCount = 0
+            offlineListener.stop()
             cancelVadPolling()
             isListening = false
             onListeningRms(0f)
@@ -1589,6 +1646,8 @@ class TessSpeechController(
         released = true
         cancelVadPolling()
         stopListening()
+        offlineListener.release()
+        offlineListening.release()
         stopSpeaking()
         neuralProducerJob?.cancel()
         neuralScope.cancel()
