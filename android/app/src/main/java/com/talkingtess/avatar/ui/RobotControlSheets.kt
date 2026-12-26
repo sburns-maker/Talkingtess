@@ -346,7 +346,7 @@ fun RobotSettingsAndDiagnosticsSheet(
             val layerLabel = when {
                 s.gpuOffloadLayers < 0 -> "Auto"
                 s.gpuOffloadLayers == 0 -> "0 (CPU only)"
-                s.gpuOffloadLayers >= 99 -> "All layers (99)"
+                s.gpuOffloadLayers > 7 -> "Limited to 7 layers (safety hotfix)"
                 else -> "${s.gpuOffloadLayers} layers"
             }
             Text("GPU Layer Offload: $layerLabel", fontSize = 12.sp, color = SheetText)
@@ -362,21 +362,21 @@ fun RobotSettingsAndDiagnosticsSheet(
                     label = { Text("CPU", fontSize = 11.sp) },
                 )
                 FilterChip(
-                    selected = s.gpuOffloadLayers == 14,
-                    onClick = { viewModel.updateSettings(s.copy(gpuOffloadLayers = 14)) },
-                    label = { Text("14L Partial", fontSize = 11.sp) },
+                    selected = s.gpuOffloadLayers == 4,
+                    onClick = { viewModel.updateSettings(s.copy(gpuOffloadLayers = 4)) },
+                    label = { Text("4L Partial", fontSize = 11.sp) },
                 )
                 FilterChip(
-                    selected = s.gpuOffloadLayers >= 99,
-                    onClick = { viewModel.updateSettings(s.copy(gpuOffloadLayers = 99)) },
-                    label = { Text("Full GPU", fontSize = 11.sp) },
+                    selected = s.gpuOffloadLayers == 7,
+                    onClick = { viewModel.updateSettings(s.copy(gpuOffloadLayers = 7)) },
+                    label = { Text("7L Partial", fontSize = 11.sp) },
                 )
             }
             if (s.gpuOffloadLayers in 1..98) {
                 Slider(
-                    value = s.gpuOffloadLayers.toFloat(),
+                    value = s.gpuOffloadLayers.coerceIn(1, 7).toFloat(),
                     onValueChange = { viewModel.updateSettings(s.copy(gpuOffloadLayers = it.roundToInt())) },
-                    valueRange = 1f..40f,
+                    valueRange = 1f..7f,
                 )
             }
 
@@ -385,8 +385,14 @@ fun RobotSettingsAndDiagnosticsSheet(
                 enabled = !benchRunning,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (benchRunning) "Benchmarking CPU vs Partial vs Full GPU…" else "Run GPU Offload Benchmark")
+                Text(if (benchRunning) "Benchmark running…" else "Benchmark CPU baseline")
             }
+            OutlinedButton(
+                onClick = { viewModel.runGpuOffloadBenchmark(gpu = true) },
+                enabled = !benchRunning && gpuProbe.gpuAvailable,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Test GPU (4 layers)") }
+            Text("Experimental: run CPU and GPU tests separately on a cool phone. Full offload disabled.", fontSize = 11.sp, color = SheetMuted)
             if (benchRows.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     benchRows.forEach { row ->
