@@ -20,6 +20,13 @@ import kotlin.coroutines.resumeWithException
 /** One explicitly requested camera snapshot. No storage, preview recording, or image upload. */
 object RobotVision {
     suspend fun look(context: Context, owner: LifecycleOwner, front: Boolean, rotation: Int): String {
+        val names = labels(context, owner, front, rotation)
+        return if (names.isEmpty())
+            "I can't make out anything confidently. Move it a little closer, will you?"
+        else "My camera picked up possible labels: ${names.joinToString(", ")}. I'm not completely certain, though."
+    }
+
+    suspend fun labels(context: Context, owner: LifecycleOwner, front: Boolean, rotation: Int): List<String> {
         val main = ContextCompat.getMainExecutor(context)
         var provider: ProcessCameraProvider? = null
         var analysis: ImageAnalysis? = null
@@ -71,10 +78,7 @@ object RobotVision {
                                             if (task.isSuccessful) {
                                                 val names = task.result.orEmpty().sortedByDescending { it.confidence }
                                                     .take(3).map { it.text.lowercase(java.util.Locale.ROOT) }.distinct()
-                                                val reply = if (names.isEmpty())
-                                                    "I can't make out anything confidently. Move it a little closer, will you?"
-                                                else "My camera picked up possible labels: ${names.joinToString(", ")}. I'm not completely certain, though."
-                                                result.resume(reply)
+                                                result.resume(names)
                                             } else {
                                                 result.resumeWithException(task.exception ?: IllegalStateException("Image recognition failed"))
                                             }

@@ -58,6 +58,7 @@ fun RobotFaceScreen(
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     var frontCamera by remember { mutableStateOf(true) }
+    var companionSettings by remember { mutableStateOf(false) }
     val cameraGranted = {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
@@ -73,6 +74,22 @@ fun RobotFaceScreen(
     LaunchedEffect(state.robotLookRequest) {
         val id = state.robotLookRequest
         if (id == 0L) return@LaunchedEffect
+        val ambient = state.robotAmbientLook
+        if (ambient) {
+            val labels = if (!cameraGranted()) null else try {
+                @Suppress("DEPRECATION")
+                val rotation = (context as? Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
+                RobotVision.labels(context, owner, frontCamera, rotation)
+            } catch (e: TimeoutCancellationException) {
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            viewModel.completeRobotPresence(id, labels)
+            return@LaunchedEffect
+        }
         if (!cameraGranted()) {
             viewModel.completeRobotLook(id, "No camera permission yet. Tap Look to enable it, then ask me again.")
             return@LaunchedEffect
@@ -122,6 +139,33 @@ fun RobotFaceScreen(
         ConversationPhase.SPEAKING -> "Speaking"
         }
     }
+    if (companionSettings) {
+        AlertDialog(
+            onDismissRequest = { companionSettings = false },
+            title = { Text("Companion behavior") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Arm the mic first. These choices last only for the current 10-minute session.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Spontaneous banter", modifier = Modifier.weight(1f))
+                        Switch(checked = state.robotCompanion, enabled = state.robotArmed,
+                            onCheckedChange = viewModel::setRobotCompanion)
+                    }
+                    Text("May make a playful remark after hearing Alexa or after a few quiet minutes. No room speech sent to the brain for these remarks.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Camera presence checks", modifier = Modifier.weight(1f))
+                        Switch(checked = state.robotPresence, enabled = state.robotArmed && state.robotCompanion,
+                            onCheckedChange = {
+                                if (it && !cameraGranted()) cameraPermission.launch(Manifest.permission.CAMERA)
+                                else viewModel.setRobotPresence(it)
+                            })
+                    }
+                    Text("Optional local snapshot about every 90 seconds when idle. No pictures saved or uploaded. Grant camera permission first, then re-arm and enable. Unsolicited remarks and scans are quiet from 10 PM to 7 AM.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { companionSettings = false }) { Text("Done") } }
+        )
+    }
     val accent = when (state.phase) {
         ConversationPhase.LISTENING -> Color(0xFFA8FDC2)
         ConversationPhase.THINKING -> Color(0xFFB3ADFF)
@@ -138,6 +182,9 @@ fun RobotFaceScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("T E S S", color = FaceIce, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            TextButton(onClick = { companionSettings = true }) {
+                Text(if (state.robotCompanion) "Companion on" else "Companion")
+            }
             Spacer(Modifier.weight(1f))
             Text(phaseLabel, color = accent, fontSize = 14.sp)
             Spacer(Modifier.weight(1f))
@@ -160,7 +207,9 @@ fun RobotFaceScreen(
             val surprised = state.emotion == Emotion.SURPRISED
             val think = state.phase == ConversationPhase.THINKING
             val listen = state.phase == ConversationPhase.LISTENING
-            val gaze = if (think) 0.55f + face.gazeX * 0.22f else face.gazeX * 0.6f
+            val playful = state.emotion == Emotion.PLAYFUL
+            val idleSideEye = playful && !think && !listen
+            val gaze = if (idleSideEye) 0.8f else if (think) 0.55f + face.gazeX * 0.22f else face.gazeX * 0.6f
 
             for (side in listOf(-1, 1)) {
                 val x = cx + side * 138f * unit + gaze * 14f * unit * motion
@@ -168,6 +217,7 @@ fun RobotFaceScreen(
                 val blink = if (side == -1) face.blinkLeft else face.blinkRight
                 val baseHeight = when {
                     surprised || listen -> 119f
+                    playful -> if (side == -1) 58f else 96f
                     happy -> 83f
                     empathy -> 91f
                     else -> 104f
@@ -185,7 +235,7 @@ fun RobotFaceScreen(
                     val browY = eyeY - 80f * unit
                     val brow = Path().apply {
                         moveTo(x - 42f * unit, browY + if (empathy) side * 5f * unit else 0f)
-                        quadraticBezierTo(x, browY - (if (surprised || think) 21f else 10f) * unit,
+                        quadraticBezierTo(x, browY - (if (playful && side == 1) 36f else if (surprised || think) 21f else 10f) * unit,
                             x + 42f * unit, browY + if (empathy) -side * 5f * unit else 0f)
                     }
                     drawPath(brow, accent.copy(alpha = 0.65f), style = Stroke(6f * unit, cap = StrokeCap.Round))
@@ -204,8 +254,8 @@ fun RobotFaceScreen(
             } else {
                 val curve = if (think) 4f else 12f + face.smile * 24f
                 val smile = Path().apply {
-                    moveTo(cx - width / 2f, mouthY)
-                    quadraticBezierTo(cx, mouthY + curve * unit, cx + width / 2f, mouthY)
+                    moveTo(cx - width / 2f, mouthY + if (playful) 8f * unit else 0f)
+                    quadraticBezierTo(cx, mouthY + curve * unit, cx + width / 2f, mouthY - if (playful) 9f * unit else 0f)
                 }
                 drawPath(smile, accent, style = Stroke(9f * unit, cap = StrokeCap.Round))
             }

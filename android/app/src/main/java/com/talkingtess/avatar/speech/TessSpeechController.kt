@@ -526,7 +526,9 @@ class TessSpeechController(
     fun speak(text: String, preRenderedWav: ByteArray? = null) {
         val clean = text.trim()
         if (clean.isEmpty()) return
+        val requestedGeneration = speechGenId.get()
         mainHandler.post {
+            if (speechGenId.get() != requestedGeneration) return@post
             stopSpeakingNow()
             checkMediaVolumeAndRequestFocus()
 

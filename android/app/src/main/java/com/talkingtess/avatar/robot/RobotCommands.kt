@@ -9,6 +9,9 @@ object RobotCommands {
         else if (followUp) text.trim() else null
     }
 
+    fun isRivalAddress(text: String): Boolean =
+        Regex("^\\s*(?:hey[ ,]+)?alexa\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)
+
     private fun normalize(text: String) = text.lowercase(java.util.Locale.ROOT)
         .replace(Regex("[^a-z0-9 ]"), " ").replace(Regex("\\s+"), " ").trim()
     fun isStop(text: String): Boolean = normalize(text) in setOf(

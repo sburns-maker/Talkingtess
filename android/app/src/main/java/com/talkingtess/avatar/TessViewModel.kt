@@ -3,6 +3,8 @@ package com.talkingtess.avatar
 import android.app.Application
 import android.os.SystemClock
 import com.talkingtess.avatar.robot.RobotCommands
+import com.talkingtess.avatar.robot.RobotInitiative
+import java.util.Calendar
 import kotlinx.coroutines.delay
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -63,6 +65,9 @@ data class CallUiState(
     val robotArmed: Boolean = false,
     val robotWaitingForWake: Boolean = false,
     val robotLookRequest: Long = 0L,
+    val robotCompanion: Boolean = false,
+    val robotPresence: Boolean = false,
+    val robotAmbientLook: Boolean = false,
 )
 
 class TessViewModel(application: Application) : AndroidViewModel(application) {
@@ -99,6 +104,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private var robotRetryJob: Job? = null
     private var robotExpiryJob: Job? = null
     private var nextLookId = 0L
+    private val initiative = RobotInitiative()
+    private var robotUnsolicitedSpeech = false
+    private fun localHour() = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
     val speechController = TessSpeechController(
         context = application,
@@ -162,7 +170,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (robotMode) {
                 if (_uiState.value.robotArmed) {
-                    robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+                    if (!robotUnsolicitedSpeech) robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+                    else robotFollowUpUntil = 0L
+                    robotUnsolicitedSpeech = false
+                    initiative.activity(SystemClock.elapsedRealtime())
                     scheduleRobotListen()
                 }
             } else if (_uiState.value.settings.handsFreeLoop) {
@@ -312,7 +323,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppBackgrounded() {
-        activeReplyJob?.cancel()
+        stopAllAudio()
         localLlmService.onAppBackgrounded()
         kokoroTtsService.onAppBackgrounded()
         speechController.stopSpeaking()
@@ -350,7 +361,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         robotExpiryJob = null
         robotArmedUntil = 0L
         robotFollowUpUntil = 0L
-        _uiState.update { it.copy(robotArmed = false, robotWaitingForWake = false) }
+        robotUnsolicitedSpeech = false
+        _uiState.update { it.copy(robotArmed = false, robotWaitingForWake = false,
+            robotCompanion = false, robotPresence = false) }
     }
 
     fun toggleRobotArm() {
@@ -360,6 +373,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         stopAllAudio()
+        initiative.reset(SystemClock.elapsedRealtime())
         robotArmedUntil = SystemClock.elapsedRealtime() + 10 * 60_000L
         robotExpiryJob = viewModelScope.launch {
             delay(10 * 60_000L)
@@ -385,9 +399,50 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 disarmRobot()
                 _uiState.update { it.copy(statusText = "Wake session ended · tap Arm") }
             } else {
+                val now = SystemClock.elapsedRealtime()
+                val state = _uiState.value
+                if (now >= robotFollowUpUntil && state.robotCompanion && state.settings.speakReplies) {
+                    if (state.robotPresence && initiative.shouldScan(now, localHour())) {
+                        requestRobotLook(ambient = true)
+                        return@launch
+                    }
+                    val remark = initiative.idle(now, localHour())
+                    if (remark != null) {
+                        speakRobotLine(remark, Emotion.PLAYFUL, unsolicited = true)
+                        return@launch
+                    }
+                }
                 startListening()
             }
         }
+    }
+
+    fun setRobotCompanion(enabled: Boolean) {
+        if (!robotMode || !_uiState.value.robotArmed) return
+        if (!enabled && _uiState.value.robotAmbientLook) {
+            _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false, phase = ConversationPhase.IDLE) }
+            animationController.phase = ConversationPhase.IDLE
+            scheduleRobotListen()
+        }
+        if (!enabled && robotUnsolicitedSpeech) {
+            speechController.stopSpeaking()
+            animationController.phase = ConversationPhase.IDLE
+            _uiState.update { it.copy(phase = ConversationPhase.IDLE) }
+            robotUnsolicitedSpeech = false
+            scheduleRobotListen()
+        }
+        if (enabled) initiative.reset(SystemClock.elapsedRealtime())
+        _uiState.update { it.copy(robotCompanion = enabled, robotPresence = enabled && it.robotPresence) }
+    }
+
+    fun setRobotPresence(enabled: Boolean) {
+        if (!robotMode || !_uiState.value.robotArmed || !_uiState.value.robotCompanion) return
+        if (!enabled && _uiState.value.robotAmbientLook) {
+            _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false, phase = ConversationPhase.IDLE) }
+            animationController.phase = ConversationPhase.IDLE
+            scheduleRobotListen()
+        }
+        _uiState.update { it.copy(robotPresence = enabled) }
     }
 
     fun robotTalk() {
@@ -405,7 +460,22 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             stopAllAudio()
             return
         }
-        val addressed = RobotCommands.addressed(transcript, !armed || SystemClock.elapsedRealtime() < robotFollowUpUntil)
+        val now = SystemClock.elapsedRealtime()
+        initiative.activity(now)
+        // A leading Alexa wake word belongs to that device, not our conversation.
+        if (armed && _uiState.value.robotCompanion && RobotCommands.isRivalAddress(transcript)) {
+            robotFollowUpUntil = 0L
+            val remark = initiative.rivalry(transcript, now, localHour())
+            if (remark != null && _uiState.value.settings.speakReplies) {
+                speakRobotLine(remark, Emotion.PLAYFUL, unsolicited = true)
+            } else {
+                animationController.phase = ConversationPhase.IDLE
+                _uiState.update { it.copy(phase = ConversationPhase.IDLE, robotWaitingForWake = true) }
+                scheduleRobotListen()
+            }
+            return
+        }
+        val addressed = RobotCommands.addressed(transcript, !armed || now < robotFollowUpUntil)
         if (addressed == null) {
             animationController.phase = ConversationPhase.IDLE
             _uiState.update { it.copy(phase = ConversationPhase.IDLE, partialTranscript = "", robotWaitingForWake = true) }
@@ -428,8 +498,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         sendMessage(addressed)
     }
 
-    fun requestRobotLook() {
+    fun requestRobotLook(ambient: Boolean = false) {
         if (!robotMode || _uiState.value.robotLookRequest != 0L) return
+        if (ambient && (!_uiState.value.robotArmed || !_uiState.value.robotCompanion || !_uiState.value.robotPresence)) return
+        robotUnsolicitedSpeech = false
         robotRetryJob?.cancel()
         robotRetryJob = null
         activeReplyJob?.cancel()
@@ -440,25 +512,47 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         animationController.phase = ConversationPhase.THINKING
         animationController.setEmotionState(Emotion.CURIOUS, 1f)
         val id = ++nextLookId
-        _uiState.update { it.copy(robotLookRequest = id, phase = ConversationPhase.THINKING,
+        _uiState.update { it.copy(robotLookRequest = id, robotAmbientLook = ambient, phase = ConversationPhase.THINKING,
             statusText = "Camera on · looking", emotion = Emotion.CURIOUS, errorBanner = null, micLevel = 0f) }
     }
 
     fun completeRobotLook(id: Long, message: String) {
         if (!robotMode || _uiState.value.robotLookRequest != id || id == 0L) return
-        _uiState.update { it.copy(robotLookRequest = 0L) }
+        if (_uiState.value.robotAmbientLook) return
+        _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false) }
         speakRobotLine(message, Emotion.CURIOUS)
     }
 
-    private fun speakRobotLine(text: String, emotion: Emotion) {
-        animationController.setEmotionState(emotion, 1f)
+    fun completeRobotPresence(id: Long, labels: List<String>?) {
+        val state = _uiState.value
+        if (!robotMode || id == 0L || id != state.robotLookRequest || !state.robotAmbientLook) return
         animationController.phase = ConversationPhase.IDLE
-        _uiState.update { it.copy(emotion = emotion, phase = ConversationPhase.IDLE,
-            captionSpeaker = "Tess", captionText = text, statusText = "Live · Ready") }
-        if (_uiState.value.settings.speakReplies) {
+        _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false,
+            phase = ConversationPhase.IDLE, statusText = "Live · Ready",
+            robotPresence = labels != null && it.robotPresence,
+            errorBanner = if (labels == null) "Presence checks paused · check camera permission" else it.errorBanner) }
+        val remark = if (labels != null && state.robotArmed && state.robotCompanion && state.robotPresence)
+            initiative.presence(labels, SystemClock.elapsedRealtime(), localHour()) else null
+        if (remark != null) speakRobotLine(remark, Emotion.SURPRISED, unsolicited = true)
+        else scheduleRobotListen()
+    }
+
+    private fun speakRobotLine(text: String, emotion: Emotion, unsolicited: Boolean = false) {
+        robotRetryJob?.cancel()
+        robotRetryJob = null
+        speechController.stopListening()
+        robotUnsolicitedSpeech = unsolicited
+        val audible = _uiState.value.settings.speakReplies
+        val phase = if (audible) ConversationPhase.THINKING else ConversationPhase.IDLE
+        animationController.setEmotionState(emotion, 1f)
+        animationController.phase = phase
+        _uiState.update { it.copy(emotion = emotion, phase = phase, robotWaitingForWake = false,
+            captionSpeaker = "Tess", captionText = text, statusText = if (audible) "Preparing voice…" else "Live · Ready") }
+        if (audible) {
             speechController.speak(text)
         } else {
-            robotFollowUpUntil = SystemClock.elapsedRealtime() + 45_000L
+            robotFollowUpUntil = if (unsolicited) 0L else SystemClock.elapsedRealtime() + 45_000L
+            robotUnsolicitedSpeech = false
             scheduleRobotListen()
         }
     }
@@ -474,6 +568,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startListening() {
+        robotUnsolicitedSpeech = false
         robotRetryJob?.cancel()
         robotRetryJob = null
         if (robotMode && _uiState.value.robotArmed && SystemClock.elapsedRealtime() >= robotArmedUntil) {
@@ -500,7 +595,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopAllAudio() {
         disarmRobot()
-        _uiState.update { it.copy(robotLookRequest = 0L) }
+        _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false) }
         localLlmService.cancelGeneration()
         kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
@@ -519,6 +614,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty()) return
+        robotUnsolicitedSpeech = false
+        initiative.activity(SystemClock.elapsedRealtime())
         localLlmService.cancelGeneration()
         kokoroTtsService.cancelSynthesis()
         activeReplyJob?.cancel()
