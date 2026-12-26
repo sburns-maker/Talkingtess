@@ -2,6 +2,96 @@ package com.talkingtess.avatar.llm
 
 import com.talkingtess.avatar.memory.ChatMessage
 import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONObject
+
+/**
+ * Hardware compute backend mode matching `tess::ComputeBackendMode` in `tess_llama_engine.h`.
+ */
+enum class ComputeBackendMode(val nativeValue: Int, val label: String, val detail: String) {
+    AUTO(0, "Auto", "Uses Vulkan GPU when verified and RAM permits, with CPU recovery"),
+    CPU_ONLY(1, "CPU (ARM KleidiAI)", "Pure ARM64 CPU inference using KleidiAI quantized kernels"),
+    VULKAN_GPU(2, "Vulkan GPU", "Force Vulkan GPU layer offloading with automatic CPU recovery on error"),
+}
+
+data class GpuDeviceProbe(
+    val gpuAvailable: Boolean = false,
+    val deviceName: String = "",
+    val deviceDescription: String = "",
+    val freeMb: Long = 0L,
+    val totalMb: Long = 0L,
+    val backends: String = "",
+) {
+    companion object {
+        fun fromJson(json: String): GpuDeviceProbe = runCatching {
+            val o = JSONObject(json)
+            GpuDeviceProbe(
+                gpuAvailable = o.optBoolean("gpuAvailable", false),
+                deviceName = o.optString("deviceName", ""),
+                deviceDescription = o.optString("deviceDescription", ""),
+                freeMb = o.optLong("freeMb", 0L),
+                totalMb = o.optLong("totalMb", 0L),
+                backends = o.optString("backends", ""),
+            )
+        }.getOrDefault(GpuDeviceProbe())
+    }
+}
+
+data class NativeBackendStatus(
+    val modelLoaded: Boolean = false,
+    val usingGpu: Boolean = false,
+    val activeBackend: String = "Unloaded",
+    val gpuDeviceName: String = "",
+    val gpuDeviceDesc: String = "",
+    val offloadedLayers: Int = 0,
+    val totalLayers: Int = 0,
+    val requestedBackendMode: Int = ComputeBackendMode.AUTO.nativeValue,
+    val requestedGpuLayers: Int = 0,
+    val fallbackReason: String = "",
+) {
+    /** Honest display string: only claims GPU when runtime actually reports offloaded layers on a GPU device. */
+    fun verifiedSummary(): String = when {
+        !modelLoaded -> activeBackend
+        usingGpu && offloadedLayers > 0 ->
+            "${activeBackend.ifBlank { "Vulkan GPU" }} · $offloadedLayers/$totalLayers layers"
+        fallbackReason.isNotBlank() ->
+            "${activeBackend.ifBlank { "CPU" }} (fallback)"
+        else -> activeBackend.ifBlank { "CPU" }
+    }
+
+    companion object {
+        fun fromJson(json: String): NativeBackendStatus = runCatching {
+            val o = JSONObject(json)
+            NativeBackendStatus(
+                modelLoaded = o.optBoolean("modelLoaded", false),
+                usingGpu = o.optBoolean("usingGpu", false),
+                activeBackend = o.optString("activeBackend", "Unloaded"),
+                gpuDeviceName = o.optString("gpuDeviceName", ""),
+                gpuDeviceDesc = o.optString("gpuDeviceDesc", ""),
+                offloadedLayers = o.optInt("offloadedLayers", 0),
+                totalLayers = o.optInt("totalLayers", 0),
+                requestedBackendMode = o.optInt("requestedBackendMode", 0),
+                requestedGpuLayers = o.optInt("requestedGpuLayers", 0),
+                fallbackReason = o.optString("fallbackReason", ""),
+            )
+        }.getOrDefault(NativeBackendStatus())
+    }
+}
+
+data class GpuBenchmarkRow(
+    val label: String,
+    val requestedLayers: Int,
+    val verifiedBackend: String,
+    val usingGpu: Boolean,
+    val offloadedLayers: Int,
+    val totalLayers: Int,
+    val loadTimeMs: Long,
+    val ttftMs: Double,
+    val tokensPerSec: Double,
+    val generatedTokens: Int,
+    val ramAvailAfterMb: Long,
+    val fallbackReason: String = "",
+    val error: String? = null,
+)
 
 /**
  * Returned directly by native llama.cpp JNI bridge (`tess_llama_jni.cpp`).
@@ -46,6 +136,13 @@ data class LlmPerformanceStats(
     val lastError: String? = null,
     val backendInfo: String = "",
     val systemInfo: String = "",
+    val activeBackendLabel: String = "CPU",
+    val usingGpu: Boolean = false,
+    val gpuAvailable: Boolean = false,
+    val gpuDeviceDescription: String = "",
+    val offloadedLayers: Int = 0,
+    val totalLayers: Int = 0,
+    val fallbackReason: String? = null,
     val loadTimeMs: Long = 0L,
     val promptTokens: Int = 0,
     val cachedPrefixTokens: Int = 0,
@@ -130,7 +227,16 @@ object LlamaNativeBridge {
     }
 
     external fun nativeInit(nativeLibDir: String): Boolean
-    external fun nativeLoadModel(modelPath: String, nCtx: Int, nThreads: Int, nBatch: Int): Boolean
+    external fun nativeProbeGpuDevices(): String
+    external fun nativeGetBackendStatus(): String
+    external fun nativeLoadModel(
+        modelPath: String,
+        nCtx: Int,
+        nThreads: Int,
+        nBatch: Int,
+        backendMode: Int,
+        nGpuLayers: Int,
+    ): Boolean
     external fun nativeUnloadModel()
     external fun nativeIsModelLoaded(): Boolean
     external fun nativeSetThreads(nThreads: Int)

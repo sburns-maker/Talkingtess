@@ -53,15 +53,6 @@ enum class PersonalityPreset(
     ),
 }
 
-enum class GraphicsQuality(
-    val label: String,
-    val detail: String,
-) {
-    LOW("Battery Saver", "75% scale · 30 FPS cap"),
-    BALANCED("Balanced", "Adaptive 85–100% · FXAA · 30–60 FPS"),
-    HIGH("High Realism", "Native 100% · FXAA · Full lighting · 60 FPS"),
-}
-
 data class CompanionSettings(
     val backendMode: BackendMode = BackendMode.AUTO_SMART,
     val selectedModelId: String = "qwen3-1.7b-q4km",
@@ -79,7 +70,6 @@ data class CompanionSettings(
     val handsFreeLoop: Boolean = false,
     val showCaptions: Boolean = true,
     val reducedMotion: Boolean = false,
-    val graphicsQuality: GraphicsQuality = GraphicsQuality.BALANCED,
     // v2.7.0 Personality, responsiveness, quiet hours, optional cloud & hardware prep
     val personalityPreset: PersonalityPreset = PersonalityPreset.SNARKY_DESKTOP,
     val sarcasmLevel: Float = 0.65f,
@@ -97,6 +87,25 @@ data class CompanionSettings(
     val allowCloudCameraLabels: Boolean = false,
     val esp32HeadEnabled: Boolean = false,
     val esp32DeviceAddress: String = "",
+    // v2.8.0 Hardware acceleration, Kokoro provider, display, face tracking & MG90S calibration
+    val computeBackendMode: com.talkingtess.avatar.llm.ComputeBackendMode =
+        com.talkingtess.avatar.llm.ComputeBackendMode.AUTO,
+    val gpuOffloadLayers: Int = -1, // -1 = Auto, 0 = CPU only, 1..99 = explicit GPU layers
+    val kokoroProvider: com.talkingtess.avatar.speech.KokoroOnnxProvider =
+        com.talkingtess.avatar.speech.KokoroOnnxProvider.CPU,
+    val landscapeLock: Boolean = true,
+    val faceTrackingEnabled: Boolean = false,
+    val servoPanTrimDeg: Float = 0f,
+    val servoTiltTrimDeg: Float = 0f,
+    val servoPanMinDeg: Float = -45f,
+    val servoPanMaxDeg: Float = 45f,
+    val servoTiltMinDeg: Float = -15f,
+    val servoTiltMaxDeg: Float = 20f,
+    val servoInvertPan: Boolean = false,
+    val servoInvertTilt: Boolean = false,
+    val servoMaxSpeedDegPerSec: Float = 90f,
+    val servoCalibrated: Boolean = false,
+    val servoMovementArmed: Boolean = false,
 )
 
 /**
@@ -302,11 +311,23 @@ class SqliteTessMemoryStore(context: Context) :
         val mode = runCatching { BackendMode.valueOf(modeName ?: "") }.getOrDefault(BackendMode.AUTO_SMART)
         val voiceModeName = prefs.getString("voice_engine_mode", VoiceEngineMode.AUTO_NEURAL.name)
         val voiceMode = runCatching { VoiceEngineMode.valueOf(voiceModeName ?: "") }.getOrDefault(VoiceEngineMode.AUTO_NEURAL)
-        val qualityName = prefs.getString("graphics_quality", GraphicsQuality.BALANCED.name)
-        val quality = runCatching { GraphicsQuality.valueOf(qualityName ?: "") }.getOrDefault(GraphicsQuality.BALANCED)
         val personalityName = prefs.getString("personality_preset", PersonalityPreset.SNARKY_DESKTOP.name)
         val personality = runCatching { PersonalityPreset.valueOf(personalityName ?: "") }
             .getOrDefault(PersonalityPreset.SNARKY_DESKTOP)
+        val computeModeName = prefs.getString(
+            "compute_backend_mode",
+            com.talkingtess.avatar.llm.ComputeBackendMode.AUTO.name,
+        )
+        val computeMode = runCatching {
+            com.talkingtess.avatar.llm.ComputeBackendMode.valueOf(computeModeName ?: "")
+        }.getOrDefault(com.talkingtess.avatar.llm.ComputeBackendMode.AUTO)
+        val kokoroProvName = prefs.getString(
+            "kokoro_provider",
+            com.talkingtess.avatar.speech.KokoroOnnxProvider.CPU.name,
+        )
+        val kokoroProv = runCatching {
+            com.talkingtess.avatar.speech.KokoroOnnxProvider.valueOf(kokoroProvName ?: "")
+        }.getOrDefault(com.talkingtess.avatar.speech.KokoroOnnxProvider.CPU)
         return CompanionSettings(
             backendMode = mode,
             selectedModelId = prefs.getString("selected_model_id", "qwen3-1.7b-q4km") ?: "qwen3-1.7b-q4km",
@@ -326,7 +347,6 @@ class SqliteTessMemoryStore(context: Context) :
             handsFreeLoop = prefs.getBoolean("hands_free_loop", false),
             showCaptions = prefs.getBoolean("show_captions", true),
             reducedMotion = prefs.getBoolean("reduced_motion", false),
-            graphicsQuality = quality,
             personalityPreset = personality,
             sarcasmLevel = prefs.getFloat("sarcasm_level", 0.65f).coerceIn(0f, 1f),
             spontaneityLevel = prefs.getFloat("spontaneity_level", 0.50f).coerceIn(0f, 1f),
@@ -343,6 +363,22 @@ class SqliteTessMemoryStore(context: Context) :
             allowCloudCameraLabels = prefs.getBoolean("allow_cloud_camera_labels", false),
             esp32HeadEnabled = prefs.getBoolean("esp32_head_enabled", false),
             esp32DeviceAddress = prefs.getString("esp32_device_address", "") ?: "",
+            computeBackendMode = computeMode,
+            gpuOffloadLayers = prefs.getInt("gpu_offload_layers", -1).coerceIn(-1, 99),
+            kokoroProvider = kokoroProv,
+            landscapeLock = prefs.getBoolean("landscape_lock", true),
+            faceTrackingEnabled = prefs.getBoolean("face_tracking_enabled", false),
+            servoPanTrimDeg = prefs.getFloat("servo_pan_trim_deg", 0f).coerceIn(-20f, 20f),
+            servoTiltTrimDeg = prefs.getFloat("servo_tilt_trim_deg", 0f).coerceIn(-20f, 20f),
+            servoPanMinDeg = prefs.getFloat("servo_pan_min_deg", -45f).coerceIn(-75f, 0f),
+            servoPanMaxDeg = prefs.getFloat("servo_pan_max_deg", 45f).coerceIn(0f, 75f),
+            servoTiltMinDeg = prefs.getFloat("servo_tilt_min_deg", -15f).coerceIn(-30f, 0f),
+            servoTiltMaxDeg = prefs.getFloat("servo_tilt_max_deg", 20f).coerceIn(0f, 35f),
+            servoInvertPan = prefs.getBoolean("servo_invert_pan", false),
+            servoInvertTilt = prefs.getBoolean("servo_invert_tilt", false),
+            servoMaxSpeedDegPerSec = prefs.getFloat("servo_max_speed_deg", 90f).coerceIn(20f, 180f),
+            servoCalibrated = prefs.getBoolean("servo_calibrated", false),
+            servoMovementArmed = prefs.getBoolean("servo_movement_armed", false),
         )
     }
 
@@ -364,7 +400,6 @@ class SqliteTessMemoryStore(context: Context) :
             .putBoolean("hands_free_loop", s.handsFreeLoop)
             .putBoolean("show_captions", s.showCaptions)
             .putBoolean("reduced_motion", s.reducedMotion)
-            .putString("graphics_quality", s.graphicsQuality.name)
             .putString("personality_preset", s.personalityPreset.name)
             .putFloat("sarcasm_level", s.sarcasmLevel.coerceIn(0f, 1f))
             .putFloat("spontaneity_level", s.spontaneityLevel.coerceIn(0f, 1f))
@@ -381,6 +416,22 @@ class SqliteTessMemoryStore(context: Context) :
             .putBoolean("allow_cloud_camera_labels", s.allowCloudCameraLabels)
             .putBoolean("esp32_head_enabled", s.esp32HeadEnabled)
             .putString("esp32_device_address", s.esp32DeviceAddress.trim())
+            .putString("compute_backend_mode", s.computeBackendMode.name)
+            .putInt("gpu_offload_layers", s.gpuOffloadLayers.coerceIn(-1, 99))
+            .putString("kokoro_provider", s.kokoroProvider.name)
+            .putBoolean("landscape_lock", s.landscapeLock)
+            .putBoolean("face_tracking_enabled", s.faceTrackingEnabled)
+            .putFloat("servo_pan_trim_deg", s.servoPanTrimDeg.coerceIn(-20f, 20f))
+            .putFloat("servo_tilt_trim_deg", s.servoTiltTrimDeg.coerceIn(-20f, 20f))
+            .putFloat("servo_pan_min_deg", s.servoPanMinDeg.coerceIn(-75f, 0f))
+            .putFloat("servo_pan_max_deg", s.servoPanMaxDeg.coerceIn(0f, 75f))
+            .putFloat("servo_tilt_min_deg", s.servoTiltMinDeg.coerceIn(-30f, 0f))
+            .putFloat("servo_tilt_max_deg", s.servoTiltMaxDeg.coerceIn(0f, 35f))
+            .putBoolean("servo_invert_pan", s.servoInvertPan)
+            .putBoolean("servo_invert_tilt", s.servoInvertTilt)
+            .putFloat("servo_max_speed_deg", s.servoMaxSpeedDegPerSec.coerceIn(20f, 180f))
+            .putBoolean("servo_calibrated", s.servoCalibrated)
+            .putBoolean("servo_movement_armed", s.servoMovementArmed && s.servoCalibrated)
             .apply()
     }
 }

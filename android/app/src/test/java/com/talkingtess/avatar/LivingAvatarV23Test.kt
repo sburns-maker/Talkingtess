@@ -6,25 +6,12 @@ import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.animation.FacialAnimationController
 import com.talkingtess.avatar.lipsync.AudioEnvelopeFrame
 import com.talkingtess.avatar.lipsync.LipSyncEngine
-import com.talkingtess.avatar.memory.CompanionSettings
-import com.talkingtess.avatar.memory.GraphicsQuality
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
 import kotlin.random.Random
 
 class LivingAvatarV23Test {
-
-    @Test
-    fun graphicsQualityPresetsCoverAllThreeProfilesWithBalancedDefault() {
-        assertEquals(GraphicsQuality.BALANCED, CompanionSettings().graphicsQuality)
-        assertEquals(3, GraphicsQuality.entries.size)
-        for (q in GraphicsQuality.entries) {
-            assertTrue("Preset ${q.name} label must be non-blank", q.label.isNotBlank())
-            assertTrue("Preset ${q.name} detail must be non-blank", q.detail.isNotBlank())
-        }
-    }
 
     @Test
     fun neutralEyeContactIsCalibratedToCameraLevelWithNaturalConvergence() {

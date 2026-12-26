@@ -13,6 +13,11 @@ enum class KokoroModelTier(val label: String) {
     STUDIO_FP32("Studio FP32"),
 }
 
+enum class KokoroOnnxProvider(val onnxName: String, val label: String) {
+    CPU("cpu", "CPU Multi-Thread"),
+    XNNPACK("xnnpack", "XNNPACK Accelerated"),
+}
+
 enum class VoiceAccent(val label: String, val lexiconFile: String) {
     US("US English", "lexicon-us-en.txt"),
     UK("British English", "lexicon-gb-en.txt"),

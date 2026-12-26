@@ -23,8 +23,8 @@ android {
         applicationId = "com.talkingtess.avatar"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20700
-        versionName = "2.7.0"
+        versionCode = 20800
+        versionName = "2.8.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -104,9 +104,6 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-    androidResources {
-        noCompress += listOf("glb", "ktx", "filamat")
-    }
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
@@ -114,8 +111,6 @@ android {
         }
     }
 }
-
-val filamentVersion = "1.70.0"
 
 // Verified official sherpa-onnx v2.0.4 Android AAR (static-linked ONNX Runtime, Apache-2.0 / MIT).
 // Downloaded once into android/.gradle/sherpa-onnx/ and verified via SHA-256 before compiling.
@@ -152,10 +147,8 @@ if (!sherpaOnnxAarFile.isFile || !sha256Hex(sherpaOnnxAarFile).equals(sherpaOnnx
 }
 
 dependencies {
-    // Google Filament PBR 3D Rendering + glTF 2.0 + KTX/Math utilities
-    implementation("com.google.android.filament:filament-android:$filamentVersion")
-    implementation("com.google.android.filament:gltfio-android:$filamentVersion")
-    implementation("com.google.android.filament:filament-utils-android:$filamentVersion")
+    // Align kotlin-stdlib-jdk8 with Kotlin 2.0.21 (previously aligned transitively by Filament)
+    implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.0.21")
 
     // Offline neural TTS (Kokoro 82M via sherpa-onnx v2.0.4, Apache-2.0) + streaming tar.bz2 extraction
     implementation(files(sherpaOnnxAarFile))

@@ -1,34 +1,7 @@
-TalkingTess v2 — Third-Party Licenses & Notices
-===============================================
+TalkingTess Mini Tess v2.8 — Third-Party Licenses & Notices
+===========================================================
 
-1. USC ICT-FaceKit (FaceXModel Light — base topology, identity PCA modes, 53 blendshapes)
-   https://github.com/ICT-VGL/ICT-FaceKit
-
-MIT License
-
-Copyright (c) 2020 USC Institute for Creative Technologies
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-------------------------------------------------------------------------
-
-2. llama.cpp & ggml (native on-device CPU inference engine)
+1. llama.cpp & ggml (native on-device CPU / Vulkan GPU inference engine)
    https://github.com/ggml-org/llama.cpp
 
 MIT License
@@ -55,40 +28,47 @@ SOFTWARE.
 
 ------------------------------------------------------------------------
 
-3. Google Filament (1.70.0) — Apache License 2.0 (Copyright Google LLC)
-   https://github.com/google/filament
+2. ARM KleidiAI (optimized ARM64 quantized CPU kernels linked into ggml-cpu)
+   https://github.com/ARM-software/kleidiai
+   Apache License 2.0 (Copyright Arm Limited and/or its affiliates)
 
-4. AndroidX / Jetpack Compose / Material 3 — Apache License 2.0 (Copyright AOSP)
+3. Khronos Vulkan-Headers (Vulkan C++ headers for ggml-vulkan GPU backend)
+   https://github.com/KhronosGroup/Vulkan-Headers
+   Apache License 2.0 / MIT License (Copyright The Khronos Group Inc.)
 
-5. Kotlin Standard Library & Coroutines — Apache License 2.0 (Copyright JetBrains s.r.o.)
+4. shaderc / glslang / SPIRV-Tools / SPIRV-Headers (compile-time shader compiler for ggml-vulkan)
+   https://github.com/google/shaderc
+   Apache License 2.0 / BSD-3-Clause
 
-6. OkHttp (4.12.0) — Apache License 2.0 (Copyright Square, Inc.)
+5. AndroidX / Jetpack Compose / Material 3 / CameraX — Apache License 2.0 (Copyright AOSP)
 
-7. Qwen3 model weights (optional, downloaded at runtime by user — not bundled in APK)
+6. Kotlin Standard Library & Coroutines — Apache License 2.0 (Copyright JetBrains s.r.o.)
+
+7. OkHttp (4.12.0) — Apache License 2.0 (Copyright Square, Inc.)
+
+8. Qwen3 model weights (optional, downloaded at runtime by user — not bundled in APK)
    https://huggingface.co/Qwen
    Apache License 2.0 (Copyright Alibaba Cloud / Qwen Team)
    Lite & Standard Q4_K_M GGUF quantizations hosted at https://huggingface.co/unsloth
 
-8. sherpa-onnx (v2.0.4, offline TTS runtime — GPL-free build)
+9. sherpa-onnx (v2.0.4, offline TTS runtime — GPL-free build)
    https://github.com/k2-fsa/sherpa-onnx
    Apache License 2.0 (Copyright Xiaomi Corporation / Next-gen Kaldi team)
 
-9. ONNX Runtime (statically linked inside libsherpa-onnx-jni.so)
-   https://github.com/microsoft/onnxruntime
-   MIT License (Copyright Microsoft Corporation)
+10. ONNX Runtime (statically linked inside libsherpa-onnx-jni.so)
+    https://github.com/microsoft/onnxruntime
+    MIT License (Copyright Microsoft Corporation)
 
-10. Kokoro-82M voice weights & English Text Normalization FST
+11. Kokoro-82M voice weights & English Text Normalization FST
     (optional, downloaded at runtime by user — not bundled in APK)
     https://huggingface.co/hexgrad/Kokoro-82M
     https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
     Apache License 2.0
 
-11. Apache Commons Compress (1.27.1, streaming .tar.bz2 extraction)
+12. Apache Commons Compress (1.27.1, streaming .tar.bz2 extraction)
     https://commons.apache.org/proper/commons-compress/
     Apache License 2.0 (Copyright The Apache Software Foundation)
 
-12. Canonical Tess v2.3.0 Living Avatar Textures, Hair, Clothing & Backdrop
-    Procedurally constructed for TalkingTess from the repository owner's authorized
-    canonical Tess reference photographs (tools/build_tess_textures_v3.py and
-    tools/build_tess_canonical_glb.py). No restricted third-party 3D assets or
-    stock imagery are bundled.
+13. Google ML Kit Image Labeling (on-demand local scene labels, no image upload)
+    https://developers.google.com/ml-kit/vision/image-labeling
+    Google APIs Terms of Service / Apache License 2.0 wrappers

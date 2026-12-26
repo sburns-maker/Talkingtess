@@ -19,13 +19,20 @@ import com.talkingtess.avatar.diagnostics.LatencySummary
 import com.talkingtess.avatar.diagnostics.LatencyTracker
 import com.talkingtess.avatar.diagnostics.ResponseTier
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
+import com.talkingtess.avatar.hardware.ActuatorConnectionState
+import com.talkingtess.avatar.hardware.AndroidBleHeadActuatorTransport
+import com.talkingtess.avatar.hardware.BleDeviceCandidate
 import com.talkingtess.avatar.hardware.DeviceProfile
 import com.talkingtess.avatar.hardware.DeviceProfileTier
+import com.talkingtess.avatar.hardware.Esp32Ack
 import com.talkingtess.avatar.hardware.HeadActuatorBridge
+import com.talkingtess.avatar.hardware.ServoCalibrationConfig
 import com.talkingtess.avatar.lipsync.LipSyncEngine
 import com.talkingtess.avatar.llm.CpuWorkloadCoordinator
 import com.talkingtess.avatar.llm.DeviceResourceMonitor
 import com.talkingtess.avatar.llm.DeviceResourceSnapshot
+import com.talkingtess.avatar.llm.GpuBenchmarkRow
+import com.talkingtess.avatar.llm.GpuDeviceProbe
 import com.talkingtess.avatar.llm.LlmPerformanceStats
 import com.talkingtess.avatar.llm.LocalModelCatalog
 import com.talkingtess.avatar.llm.ModelDownloadManager
@@ -40,8 +47,11 @@ import com.talkingtess.avatar.robot.ReflexEntry
 import com.talkingtess.avatar.robot.ReflexSelector
 import com.talkingtess.avatar.robot.RobotCommands
 import com.talkingtess.avatar.robot.RobotExpression
+import com.talkingtess.avatar.robot.RobotFaceTracker
 import com.talkingtess.avatar.robot.RobotInitiative
+import com.talkingtess.avatar.robot.TrackedFaceState
 import com.talkingtess.avatar.security.AndroidKeystoreCredentialVault
+import com.talkingtess.avatar.speech.ActiveVoicePlaybackState
 import com.talkingtess.avatar.speech.EchoAndLoopGuard
 import com.talkingtess.avatar.speech.KokoroTtsService
 import com.talkingtess.avatar.speech.KokoroVoiceCatalog
@@ -50,6 +60,7 @@ import com.talkingtess.avatar.speech.ReflexAudioCache
 import com.talkingtess.avatar.speech.ReflexCacheProgress
 import com.talkingtess.avatar.speech.TessSpeechController
 import com.talkingtess.avatar.speech.VoiceDownloadState
+import com.talkingtess.avatar.speech.VoiceDownloadStatus
 import com.talkingtess.avatar.speech.VoiceEngineMode
 import com.talkingtess.avatar.speech.VoiceModelDownloadManager
 import com.talkingtess.avatar.speech.VoicePlaybackConfig
@@ -102,14 +113,20 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     val credentialVault = AndroidKeystoreCredentialVault(application)
     val cloudUsageTracker = CloudUsageTracker(SharedPrefsUsageStore(application))
 
-    // Hardware profile & optional ESP32 BLE head actuator bridge (safe software-only default)
+    // Hardware profile, real BLE GATT actuator transport & opt-in local face tracker
     val deviceProfile: DeviceProfileTier = DeviceProfile.detect(
         totalRamMb = resourceMonitor.snapshot().totalRamMb,
         cpuCores = resourceMonitor.snapshot().cpuCores,
     )
-    val headActuator = HeadActuatorBridge()
+    val bleTransport = AndroidBleHeadActuatorTransport(application) {
+        // On unexpected link drop, disarm automatic live movement only if not yet calibrated;
+        // calibrated heads stay paused while state != CONNECTED.
+        TessDiagnostics.record("BLE", "Actuator link dropped; auto-movement paused until reconnect")
+    }
+    val headActuator = HeadActuatorBridge(bleTransport)
+    val faceTracker = RobotFaceTracker(application)
 
-    // On-device LLM (Qwen3 via llama.cpp)
+    // On-device LLM (Qwen3 via llama.cpp — CPU KleidiAI + Vulkan GPU)
     val downloadManager = ModelDownloadManager(application)
     val localLlmService = OnDeviceLlmService(application, downloadManager, resourceMonitor, cpuCoordinator)
     private val brain = TessBrain(
@@ -139,17 +156,25 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     val modelDownloadStates: StateFlow<Map<String, ModelDownloadState>> = downloadManager.states
     val llmStats: StateFlow<LlmPerformanceStats> = localLlmService.stats
+    val gpuProbe: StateFlow<GpuDeviceProbe> = localLlmService.gpuProbe
+    val gpuBenchmarkResults: StateFlow<List<GpuBenchmarkRow>> = localLlmService.benchmarkResults
+    val gpuBenchmarkRunning: StateFlow<Boolean> = localLlmService.benchmarkRunning
     val voiceDownloadStates: StateFlow<Map<String, VoiceDownloadState>> = voiceDownloadManager.states
     val neuralTtsStats: StateFlow<NeuralTtsStats> = kokoroTtsService.stats
     val latencySummary: StateFlow<LatencySummary> = latencyTracker.summary
     val reflexCacheProgress: StateFlow<ReflexCacheProgress> = reflexAudioCache.progress
     val cloudUsage: StateFlow<CloudUsageSnapshot> = cloudUsageTracker.usage
+    val bleState: StateFlow<ActuatorConnectionState> = bleTransport.stateFlow
+    val bleStatusText: StateFlow<String> = bleTransport.statusFlow
+    val bleDevices: StateFlow<List<BleDeviceCandidate>> = bleTransport.discoveredDevices
+    val bleLastAck: StateFlow<Esp32Ack?> = bleTransport.lastAck
+    val trackedFace: StateFlow<TrackedFaceState> = faceTracker.state
 
     @Volatile
     private var liveMicLevel: Float = 0f
 
     private var activeReplyJob: Job? = null
-    private var robotMode = false
+    private var robotMode = true
     private var robotArmedUntil = 0L
     private var robotFollowUpUntil = 0L
     private var robotRetryJob: Job? = null
@@ -159,6 +184,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private var robotUnsolicitedSpeech = false
     private var lastSpokenText = ""
     private var lastSpokenEndedMs = 0L
+    private var seenReadyVoicePacks: Set<String> = emptySet()
     private fun localHour() = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
 
     val speechController = TessSpeechController(
@@ -279,13 +305,26 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             )
         },
         latencyTracker = latencyTracker,
+        emotionProvider = { _uiState.value.emotion },
     )
+
+    val activeVoiceState: StateFlow<ActiveVoicePlaybackState> = speechController.activeVoiceState
 
     init {
         TessDiagnostics.init(application)
-        val loadedSettings = memoryStore.loadSettings()
+        var loadedSettings = memoryStore.loadSettings()
+        // Auto-heal voice pack selection so downloading Studio FP32 (without INT8) works immediately.
+        val healedPackId = kokoroTtsService.findBestReadyPackId(loadedSettings.selectedVoicePackId)
+        if (healedPackId != null && healedPackId != loadedSettings.selectedVoicePackId) {
+            loadedSettings = loadedSettings.copy(selectedVoicePackId = healedPackId)
+            memoryStore.saveSettings(loadedSettings)
+            TessDiagnostics.record("KOKORO", "Auto-healed selected voice pack to installed $healedPackId")
+        }
         animationController.reducedMotion = loadedSettings.reducedMotion
         headActuator.enabled = loadedSettings.esp32HeadEnabled
+        headActuator.calibration = calibrationFromSettings(loadedSettings)
+        localLlmService.configureAcceleration(loadedSettings.computeBackendMode, loadedSettings.gpuOffloadLayers)
+        kokoroTtsService.configureProvider(loadedSettings.kokoroProvider)
         localLlmService.syncCatalogStatus(loadedSettings.selectedModelId)
         kokoroTtsService.syncCatalogStatus(loadedSettings.selectedVoicePackId, loadedSettings.selectedVoiceId)
         reflexAudioCache.refreshProgress(
@@ -302,11 +341,48 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 cloudKeyMasked = credentialVault.maskedSummary(),
             )
         }
+        speechController.refreshVoiceState()
+        localLlmService.probeHardwareAsync()
+
+        // Track packs that are already READY so newly finished downloads auto-select cleanly.
+        seenReadyVoicePacks = voiceDownloadManager.states.value
+            .filterValues { it.status == VoiceDownloadStatus.READY }
+            .keys
+            .toSet()
+        viewModelScope.launch {
+            voiceDownloadManager.states.collect { stateMap ->
+                val readyNow = stateMap.filterValues { it.status == VoiceDownloadStatus.READY }.keys
+                val newlyReady = readyNow - seenReadyVoicePacks
+                seenReadyVoicePacks = readyNow
+                if (newlyReady.isNotEmpty()) {
+                    val chosen = newlyReady.firstOrNull { it == KokoroVoiceCatalog.STUDIO_FP32.id }
+                        ?: newlyReady.first()
+                    TessDiagnostics.record("KOKORO", "Auto-selecting newly downloaded voice pack: $chosen")
+                    selectVoicePack(chosen)
+                    speechController.refreshVoiceState()
+                }
+            }
+        }
+
         TessDiagnostics.record(
             "HW",
             "DeviceProfile=${deviceProfile.displayName} robotThreads=${deviceProfile.recommendedRobotLlmThreads} ctx=${deviceProfile.recommendedContextSize}",
         )
     }
+
+    private fun calibrationFromSettings(s: CompanionSettings): ServoCalibrationConfig = ServoCalibrationConfig(
+        panCenterOffsetDeg = s.servoPanTrimDeg,
+        tiltCenterOffsetDeg = s.servoTiltTrimDeg,
+        panMinDeg = s.servoPanMinDeg,
+        panMaxDeg = s.servoPanMaxDeg,
+        tiltMinDeg = s.servoTiltMinDeg,
+        tiltMaxDeg = s.servoTiltMaxDeg,
+        invertPan = s.servoInvertPan,
+        invertTilt = s.servoInvertTilt,
+        maxSpeedDegPerSec = s.servoMaxSpeedDegPerSec,
+        isCalibrated = s.servoCalibrated,
+        liveMovementArmed = s.servoCalibrated && s.servoMovementArmed,
+    )
 
     private fun idleRobotExpr(): RobotExpression {
         val s = _uiState.value.settings
@@ -388,16 +464,80 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         reflexAudioCache.startBackgroundWarmup(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed)
     }
 
-    // ESP32 actuator hook (safe no-op when disabled or disconnected)
+    // GPU offload benchmark (CPU 0 vs Partial 14 vs Full 99 layers)
+    fun runGpuOffloadBenchmark() {
+        val s = _uiState.value.settings
+        viewModelScope.launch {
+            localLlmService.runGpuOffloadBenchmark(s.selectedModelId, s.contextSize)
+        }
+    }
+
+    // ESP32 BLE actuator & MG90S calibration hooks (live movement gated by calibrated + armed)
     fun pushActuatorPose(pose: AvatarPose, expression: RobotExpression) {
-        headActuator.maybeSendPose(pose, expression)
+        val tf = faceTracker.state.value
+        val trackActive = _uiState.value.settings.faceTrackingEnabled && tf.detected
+        headActuator.maybeSendPose(
+            pose = pose,
+            expression = expression,
+            faceTrackX = tf.normX,
+            faceTrackY = tf.normY,
+            faceTrackDetected = trackActive,
+        )
+    }
+
+    fun startBleScan() = bleTransport.startScan()
+    fun stopBleScan() = bleTransport.stopScan()
+
+    fun connectBleDevice(address: String) {
+        val clean = address.trim()
+        if (clean.isEmpty()) return
+        val updated = _uiState.value.settings.copy(esp32HeadEnabled = true, esp32DeviceAddress = clean)
+        updateSettings(updated)
+        bleTransport.connect(clean)
+    }
+
+    fun disconnectBleDevice() {
+        bleTransport.disconnect()
+        val updated = _uiState.value.settings.copy(servoMovementArmed = false)
+        updateSettings(updated)
     }
 
     fun testActuatorCenter() {
-        val ok = headActuator.center()
+        val ok = headActuator.sendCalibrationCenter()
         if (!ok) {
             _uiState.update { it.copy(errorBanner = headActuator.statusText) }
         }
+    }
+
+    fun jogActuator(deltaYawDeg: Float, deltaPitchDeg: Float) {
+        val ok = headActuator.sendCalibrationJog(deltaYawDeg, deltaPitchDeg)
+        if (!ok) {
+            _uiState.update { it.copy(errorBanner = "Connect ESP32 first to run calibration jog.") }
+        }
+    }
+
+    fun runActuatorSweepTest() {
+        if (bleTransport.state != ActuatorConnectionState.CONNECTED) {
+            _uiState.update { it.copy(errorBanner = "Connect ESP32 first to run sweep test.") }
+            return
+        }
+        viewModelScope.launch {
+            val pts = listOf(0f to 0f, -20f to 0f, 20f to 0f, 0f to 10f, 0f to -8f, 0f to 0f)
+            for ((y, p) in pts) {
+                if (bleTransport.state != ActuatorConnectionState.CONNECTED) break
+                headActuator.sendCalibrationTestPose(y, p, 60f)
+                delay(700L)
+            }
+        }
+    }
+
+    fun setServoCalibratedAndArmed(calibrated: Boolean, armed: Boolean) {
+        val canArm = calibrated && armed && bleTransport.state == ActuatorConnectionState.CONNECTED
+        val updated = _uiState.value.settings.copy(
+            servoCalibrated = calibrated,
+            servoMovementArmed = canArm,
+        )
+        updateSettings(updated)
     }
 
     // LLM Model Manager actions
@@ -429,6 +569,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     // Voice Manager (Kokoro 82M) actions
     fun selectVoiceEngineMode(mode: VoiceEngineMode) {
         updateSettings(_uiState.value.settings.copy(voiceEngineMode = mode))
+        speechController.refreshVoiceState()
     }
 
     fun selectVoicePack(packId: String) {
@@ -436,6 +577,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _uiState.value.settings.copy(selectedVoicePackId = spec.id)
         updateSettings(updated)
         kokoroTtsService.syncCatalogStatus(spec.id, updated.selectedVoiceId)
+        speechController.refreshVoiceState()
     }
 
     fun selectVoicePreset(voiceId: String) {
@@ -443,11 +585,13 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _uiState.value.settings.copy(selectedVoiceId = voice.id)
         updateSettings(updated)
         kokoroTtsService.syncCatalogStatus(updated.selectedVoicePackId, voice.id)
+        speechController.refreshVoiceState()
     }
 
     fun setSpeechSpeed(speed: Float) {
         val clamped = KokoroVoiceCatalog.clampSpeed(speed)
         updateSettings(_uiState.value.settings.copy(speechSpeed = clamped))
+        speechController.refreshVoiceState()
     }
 
     fun startOrResumeVoiceDownload(packId: String) = voiceDownloadManager.startOrResumeDownload(packId)
@@ -457,8 +601,16 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         voiceDownloadManager.deletePack(packId) {
             kokoroTtsService.unloadModelIfMatches(packId)
         }
-        val current = _uiState.value.settings
+        var current = _uiState.value.settings
+        if (current.selectedVoicePackId == packId) {
+            val replacement = kokoroTtsService.findBestReadyPackId(current.selectedVoicePackId)
+            if (replacement != null) {
+                current = current.copy(selectedVoicePackId = replacement)
+                updateSettings(current)
+            }
+        }
         kokoroTtsService.syncCatalogStatus(current.selectedVoicePackId, current.selectedVoiceId)
+        speechController.refreshVoiceState()
     }
 
     fun unloadVoiceModel() = kokoroTtsService.unloadModel()
@@ -1142,6 +1294,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
         headActuator.enabled = updated.esp32HeadEnabled
+        headActuator.calibration = calibrationFromSettings(updated)
+        localLlmService.configureAcceleration(updated.computeBackendMode, updated.gpuOffloadLayers)
+        kokoroTtsService.configureProvider(updated.kokoroProvider)
         localLlmService.syncCatalogStatus(updated.selectedModelId)
         kokoroTtsService.syncCatalogStatus(updated.selectedVoicePackId, updated.selectedVoiceId)
         reflexAudioCache.refreshProgress(
@@ -1155,6 +1310,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 sourceLabel = resolveSourceLabel(updated),
             )
         }
+        speechController.refreshVoiceState()
     }
 
     fun testVoice() = previewVoice()
@@ -1177,7 +1333,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         reflexAudioCache.pauseWarmup()
-        headActuator.disconnect()
+        faceTracker.release()
+        bleTransport.release()
         speechController.release()
         localLlmService.release()
         kokoroTtsService.release()

@@ -8,8 +8,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Hardware optimization profiles tuned for Samsung Galaxy Z Fold 6 (SM-F956*)
- * and Samsung Galaxy S20 FE (SM-G781*), with clean fallbacks for generic ARM64 devices.
+ * Hardware optimization profiles tuned for Samsung Galaxy Z Fold 6 (SM-F956*, Adreno 750)
+ * and Samsung Galaxy S20 FE (SM-G781*, Adreno 650), with clean fallbacks for generic ARM64 devices.
  */
 enum class DeviceProfileTier(
     val displayName: String,
@@ -24,10 +24,10 @@ enum class DeviceProfileTier(
         displayName = "Galaxy Z Fold 6",
         recommendedRobotLlmThreads = 5,
         recommendedRobotConcurrentLlmThreads = 4,
-        recommendedRobotConcurrentTtsThreads = 2,
+        recommendedRobotConcurrentTtsThreads = 3,
         supportsAggressivePrewarm = true,
         recommendedContextSize = 2048,
-        recommendedModelHint = "Qwen3 1.7B or 4B + Kokoro INT8/FP32",
+        recommendedModelHint = "Qwen3 1.7B/4B (Vulkan GPU) + Kokoro Studio FP32",
     ),
     GALAXY_S20_FE(
         displayName = "Galaxy S20 FE (SM-G781)",
@@ -36,16 +36,16 @@ enum class DeviceProfileTier(
         recommendedRobotConcurrentTtsThreads = 2,
         supportsAggressivePrewarm = true,
         recommendedContextSize = 1536,
-        recommendedModelHint = "Qwen3 0.6B or 1.7B + Kokoro INT8",
+        recommendedModelHint = "Qwen3 0.6B/1.7B (Vulkan partial/full) + Kokoro FP32/INT8",
     ),
     GENERIC_FLAGSHIP(
         displayName = "ARM64 High-Memory",
         recommendedRobotLlmThreads = 5,
         recommendedRobotConcurrentLlmThreads = 3,
-        recommendedRobotConcurrentTtsThreads = 2,
+        recommendedRobotConcurrentTtsThreads = 3,
         supportsAggressivePrewarm = true,
         recommendedContextSize = 2048,
-        recommendedModelHint = "Qwen3 1.7B + Kokoro INT8",
+        recommendedModelHint = "Qwen3 1.7B (Vulkan GPU) + Kokoro Studio FP32",
     ),
     GENERIC_COMPACT(
         displayName = "ARM64 Standard",
@@ -54,7 +54,7 @@ enum class DeviceProfileTier(
         recommendedRobotConcurrentTtsThreads = 1,
         supportsAggressivePrewarm = false,
         recommendedContextSize = 1536,
-        recommendedModelHint = "Qwen3 0.6B + Kokoro INT8",
+        recommendedModelHint = "Qwen3 0.6B + Kokoro Compact INT8",
     ),
 }
 
@@ -96,7 +96,7 @@ object DeviceProfile {
 }
 
 // ---------------------------------------------------------------------------
-// ESP32 Bluetooth LE Pan/Tilt Head Actuator Abstraction (No Hardware Required)
+// ESP32 Bluetooth LE Pan/Tilt MG90S Servo Head Actuator + Safety Calibration
 // ---------------------------------------------------------------------------
 
 enum class ActuatorConnectionState(val label: String) {
@@ -121,7 +121,57 @@ data class Esp32Ack(
 )
 
 /**
- * Deterministic ASCII-framed serial/BLE protocol for future ESP32 pan-tilt servo firmware.
+ * Calibration offsets, adjustable soft travel limits, axis polarity, and safety lock
+ * for dual MG90S pan-and-tilt micro servos.
+ */
+data class ServoCalibrationConfig(
+    val panCenterOffsetDeg: Float = 0f,
+    val tiltCenterOffsetDeg: Float = 0f,
+    val panMinDeg: Float = -45f,
+    val panMaxDeg: Float = 45f,
+    val tiltMinDeg: Float = -15f,
+    val tiltMaxDeg: Float = 20f,
+    val invertPan: Boolean = false,
+    val invertTilt: Boolean = false,
+    val maxSpeedDegPerSec: Float = 90f,
+    val isCalibrated: Boolean = false,
+    val liveMovementArmed: Boolean = false,
+) {
+    /** Applies axis inversion, soft user limits, center trim offset, and hard MG90S stops. */
+    fun apply(raw: HeadPoseCommand): HeadPoseCommand {
+        val safePanMin = panMinDeg.coerceIn(HARD_MIN_PAN_DEG, 0f)
+        val safePanMax = panMaxDeg.coerceIn(0f, HARD_MAX_PAN_DEG)
+        val safeTiltMin = tiltMinDeg.coerceIn(HARD_MIN_TILT_DEG, 0f)
+        val safeTiltMax = tiltMaxDeg.coerceIn(0f, HARD_MAX_TILT_DEG)
+        val safeSpeedCap = maxSpeedDegPerSec.coerceIn(Esp32ServoProtocol.MIN_SPEED_DEG_PER_SEC, Esp32ServoProtocol.MAX_SPEED_DEG_PER_SEC)
+
+        val logicalYaw = (if (raw.yawDeg.isFinite()) raw.yawDeg else 0f) * (if (invertPan) -1f else 1f)
+        val logicalPitch = (if (raw.pitchDeg.isFinite()) raw.pitchDeg else 0f) * (if (invertTilt) -1f else 1f)
+
+        val clampedYaw = logicalYaw.coerceIn(safePanMin, safePanMax) + panCenterOffsetDeg.coerceIn(-20f, 20f)
+        val clampedPitch = logicalPitch.coerceIn(safeTiltMin, safeTiltMax) + tiltCenterOffsetDeg.coerceIn(-20f, 20f)
+        val clampedSpeed = (if (raw.speedDegPerSec.isFinite()) raw.speedDegPerSec else safeSpeedCap)
+            .coerceAtMost(safeSpeedCap)
+
+        return Esp32ServoProtocol.clamp(
+            HeadPoseCommand(
+                yawDeg = clampedYaw.coerceIn(HARD_MIN_PAN_DEG, HARD_MAX_PAN_DEG),
+                pitchDeg = clampedPitch.coerceIn(HARD_MIN_TILT_DEG, HARD_MAX_TILT_DEG),
+                speedDegPerSec = clampedSpeed,
+            )
+        )
+    }
+
+    companion object {
+        const val HARD_MIN_PAN_DEG = -75f
+        const val HARD_MAX_PAN_DEG = 75f
+        const val HARD_MIN_TILT_DEG = -30f
+        const val HARD_MAX_TILT_DEG = 35f
+    }
+}
+
+/**
+ * Deterministic ASCII-framed BLE protocol for ESP32 dual-MG90S pan-tilt servo firmware.
  * Target transport: BLE Nordic UART Service (NUS).
  * Frame format: `TESS1 Y:+12.5 P:-04.0 V:090 C:<XX>\n` where XX is XOR CRC-8 over payload before ` C:`.
  */
@@ -192,14 +242,21 @@ class DisconnectedBleHeadActuatorTransport : HeadActuatorTransport {
 }
 
 /**
- * Translates AvatarPose + RobotExpression into deadband-filtered, rate-limited servo packets.
- * Safe and zero-cost when disabled or disconnected.
+ * Translates AvatarPose + RobotExpression + optional face-tracking offsets into deadband-filtered,
+ * rate-limited MG90S servo packets.
+ *
+ * Hard safety invariant:
+ * Automatic movement (`maybeSendPose`) is strictly blocked unless
+ * `enabled && transport.state == CONNECTED && calibration.isCalibrated && calibration.liveMovementArmed`.
+ * Manual calibration commands (`sendCalibrationCenter`, `sendCalibrationJog`, `sendCalibrationTestPose`)
+ * work whenever `enabled && transport.state == CONNECTED` so horns can be aligned safely before arming.
  */
 class HeadActuatorBridge(
     private val transport: HeadActuatorTransport = DisconnectedBleHeadActuatorTransport(),
     private val minDeltaDeg: Float = 1.2f,
     private val minIntervalMs: Long = 50L,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    var calibration: ServoCalibrationConfig = ServoCalibrationConfig(),
 ) {
     private var lastSentMs = 0L
     private var lastYaw = Float.NaN
@@ -208,27 +265,54 @@ class HeadActuatorBridge(
 
     val connectionState: ActuatorConnectionState get() = transport.state
     val statusText: String get() = transport.statusText
+    val isLiveMovementPermitted: Boolean
+        get() = enabled &&
+            transport.state == ActuatorConnectionState.CONNECTED &&
+            calibration.isCalibrated &&
+            calibration.liveMovementArmed
 
     fun connect(address: String): Boolean {
         if (!enabled || address.isBlank()) return false
         return transport.connect(address.trim())
     }
 
-    fun disconnect() = transport.disconnect()
+    fun disconnect() {
+        lastYaw = Float.NaN
+        lastPitch = Float.NaN
+        transport.disconnect()
+    }
 
-    fun center(): Boolean {
-        if (!enabled) return false
-        val frame = Esp32ServoProtocol.encode(HeadPoseCommand(0f, 0f, 80f))
+    fun center(): Boolean = sendCalibrationCenter()
+
+    fun sendCalibrationCenter(): Boolean = sendCalibrationTestPose(0f, 0f, 70f)
+
+    fun sendCalibrationJog(deltaYawDeg: Float, deltaPitchDeg: Float): Boolean {
+        val baseYaw = if (lastYaw.isFinite()) lastYaw else 0f
+        val basePitch = if (lastPitch.isFinite()) lastPitch else 0f
+        return sendCalibrationTestPose(baseYaw + deltaYawDeg, basePitch + deltaPitchDeg, 65f)
+    }
+
+    fun sendCalibrationTestPose(yawDeg: Float, pitchDeg: Float, speedDegPerSec: Float = 75f): Boolean {
+        if (!enabled || transport.state != ActuatorConnectionState.CONNECTED) return false
+        val logical = HeadPoseCommand(yawDeg = yawDeg, pitchDeg = pitchDeg, speedDegPerSec = speedDegPerSec)
+        val calibrated = calibration.apply(logical)
+        val frame = Esp32ServoProtocol.encode(calibrated)
         val ok = transport.sendFrame(frame)
         if (ok) {
-            lastYaw = 0f
-            lastPitch = 0f
+            lastYaw = yawDeg.coerceIn(calibration.panMinDeg, calibration.panMaxDeg)
+            lastPitch = pitchDeg.coerceIn(calibration.tiltMinDeg, calibration.tiltMaxDeg)
             lastSentMs = clockMs()
         }
         return ok
     }
 
-    fun mapPoseToCommand(pose: AvatarPose, expression: RobotExpression): HeadPoseCommand {
+    fun mapPoseToCommand(
+        pose: AvatarPose,
+        expression: RobotExpression,
+        faceTrackX: Float = 0f,
+        faceTrackY: Float = 0f,
+        faceTrackDetected: Boolean = false,
+    ): HeadPoseCommand {
         val radToDeg = 57.29578f
         val baseYaw = (pose.headYaw + pose.neckYaw) * radToDeg * 1.4f
         val basePitch = (pose.headPitch + pose.neckPitch) * radToDeg * 1.2f
@@ -243,19 +327,33 @@ class HeadActuatorBridge(
             RobotExpression.AMUSEMENT -> Triple(0f, 5f, 120f)
             RobotExpression.SPEAKING, RobotExpression.NEUTRAL -> Triple(0f, 0f, 90f)
         }
-        return Esp32ServoProtocol.clamp(
+        val trackYaw = if (faceTrackDetected && expression != RobotExpression.SLEEP) {
+            (-faceTrackX.coerceIn(-1f, 1f)) * 22f
+        } else 0f
+        val trackPitch = if (faceTrackDetected && expression != RobotExpression.SLEEP) {
+            (-faceTrackY.coerceIn(-1f, 1f)) * 14f
+        } else 0f
+
+        return calibration.apply(
             HeadPoseCommand(
-                yawDeg = baseYaw + exprYaw,
-                pitchDeg = basePitch + exprPitch,
+                yawDeg = baseYaw + exprYaw + trackYaw,
+                pitchDeg = basePitch + exprPitch + trackPitch,
                 speedDegPerSec = speed,
             )
         )
     }
 
-    fun maybeSendPose(pose: AvatarPose, expression: RobotExpression, nowMs: Long = clockMs()): String? {
-        if (!enabled || transport.state != ActuatorConnectionState.CONNECTED) return null
+    fun maybeSendPose(
+        pose: AvatarPose,
+        expression: RobotExpression,
+        nowMs: Long = clockMs(),
+        faceTrackX: Float = 0f,
+        faceTrackY: Float = 0f,
+        faceTrackDetected: Boolean = false,
+    ): String? {
+        if (!isLiveMovementPermitted) return null
         if (nowMs - lastSentMs < minIntervalMs) return null
-        val cmd = mapPoseToCommand(pose, expression)
+        val cmd = mapPoseToCommand(pose, expression, faceTrackX, faceTrackY, faceTrackDetected)
         val movedEnough = lastYaw.isNaN() ||
             abs(cmd.yawDeg - lastYaw) >= minDeltaDeg ||
             abs(cmd.pitchDeg - lastPitch) >= minDeltaDeg

@@ -28,6 +28,16 @@ object SpeechTextPreprocessor {
         Regex("\\bapprox\\.(?=\\s|,|;|$)", RegexOption.IGNORE_CASE) to "approximately",
         Regex("\\bmins\\.(?=\\s|,|;|$)", RegexOption.IGNORE_CASE) to "minutes",
         Regex("\\bhrs\\.(?=\\s|,|;|$)", RegexOption.IGNORE_CASE) to "hours",
+        Regex("\\b(\\d+)\\s*ms\\b", RegexOption.IGNORE_CASE) to "$1 milliseconds",
+        Regex("\\b(\\d+(?:\\.\\d+)?)\\s*fps\\b", RegexOption.IGNORE_CASE) to "$1 frames per second",
+        Regex("\\b(\\d+(?:\\.\\d+)?)\\s*%", RegexOption.IGNORE_CASE) to "$1 percent",
+        Regex("\\bESP32\\b") to "E S P 32",
+        Regex("\\bMG90S\\b") to "M G 90 S",
+        Regex("\\bBLE\\b") to "Bluetooth L E",
+        Regex("\\bTTS\\b") to "T T S",
+        Regex("\\bGPU\\b") to "G P U",
+        Regex("\\bCPU\\b") to "C P U",
+        Regex("\\bNPU\\b") to "N P U",
     )
 
     /** Normalizes chat text into clean, natural-sounding spoken English for Kokoro. */

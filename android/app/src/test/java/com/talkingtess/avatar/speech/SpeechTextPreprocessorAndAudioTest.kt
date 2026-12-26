@@ -74,11 +74,12 @@ class SpeechTextPreprocessorAndAudioTest {
         val llmBusy = CpuWorkloadCoordinator.recommendLlmThreads(cpuCores = 8, thermalLevel = 0, lowMemory = false, ttsActive = true)
         val ttsSolo = CpuWorkloadCoordinator.recommendTtsThreads(cpuCores = 8, thermalLevel = 0, lowMemory = false, llmActive = false)
         val ttsBusy = CpuWorkloadCoordinator.recommendTtsThreads(cpuCores = 8, thermalLevel = 0, lowMemory = false, llmActive = true)
-        assertEquals(4, llmSolo)
+        assertEquals(5, llmSolo)
         assertTrue(llmBusy <= 3)
-        assertEquals(3, ttsSolo)
+        assertEquals(4, ttsSolo)
         assertEquals(2, ttsBusy)
-        assertTrue(llmBusy + ttsBusy <= 5) // keeps >=3 cores free for Filament GPU/UI/audio
+        assertTrue(llmBusy + ttsBusy <= 5) // keeps >=3 cores free for UI/audio/system
+        assertEquals(4, CpuWorkloadCoordinator.recommendTtsThreads(cpuCores = 8, thermalLevel = 0, lowMemory = false, llmActive = true, llmOnGpu = true))
 
         // Severe thermal pressure throttles TTS to 1 thread
         assertEquals(1, CpuWorkloadCoordinator.recommendTtsThreads(cpuCores = 8, thermalLevel = 3, lowMemory = false, llmActive = true))

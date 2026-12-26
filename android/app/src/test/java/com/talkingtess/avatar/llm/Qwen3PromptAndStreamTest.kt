@@ -63,7 +63,7 @@ class Qwen3PromptAndStreamTest {
 
     @Test
     fun resourceMonitorThrottlesThreadsUnderThermalStress() {
-        assertEquals(4, DeviceResourceMonitor.recommendThreads(cpuCores = 8, thermalLevel = 0, lowMemory = false))
+        assertEquals(5, DeviceResourceMonitor.recommendThreads(cpuCores = 8, thermalLevel = 0, lowMemory = false))
         assertEquals(3, DeviceResourceMonitor.recommendThreads(cpuCores = 8, thermalLevel = 2, lowMemory = false))
         assertEquals(2, DeviceResourceMonitor.recommendThreads(cpuCores = 8, thermalLevel = 3, lowMemory = false))
         assertEquals(1, DeviceResourceMonitor.recommendThreads(cpuCores = 8, thermalLevel = 4, lowMemory = false))

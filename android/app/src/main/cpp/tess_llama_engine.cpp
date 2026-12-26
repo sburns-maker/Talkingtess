@@ -135,10 +135,47 @@ std::string tokenToPiece(const llama_vocab* vocab, int32_t token) {
     return std::string(buf, static_cast<size_t>(n));
 }
 
+std::string cpuBackendLabel() {
+    const size_t reg_count = ggml_backend_reg_count();
+    for (size_t i = 0; i < reg_count; ++i) {
+        const char* name = ggml_backend_reg_name(ggml_backend_reg_get(i));
+        if (name && std::strstr(name, "CPU") != nullptr) {
+            return std::string("CPU (") + name + ")";
+        }
+    }
+    return "CPU";
+}
+
 } // namespace
 
 TessLlamaEngine::~TessLlamaEngine() {
     shutdown();
+}
+
+std::string TessLlamaEngine::escapeJson(const std::string& raw) {
+    const std::string s = sanitizeUtf8(raw);
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
 }
 
 bool TessLlamaEngine::initBackend(const std::string& native_lib_dir) {
@@ -156,7 +193,159 @@ bool TessLlamaEngine::initBackend(const std::string& native_lib_dir) {
     return true;
 }
 
-bool TessLlamaEngine::loadModel(const std::string& model_path, int n_ctx, int n_threads, int n_batch) {
+TessGpuDeviceInfo TessLlamaEngine::probeGpuDevice() const {
+    TessGpuDeviceInfo info;
+    const size_t dev_count = ggml_backend_dev_count();
+    for (size_t i = 0; i < dev_count; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) continue;
+        const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(dev);
+        if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const char* name = ggml_backend_dev_name(dev);
+            const char* desc = ggml_backend_dev_description(dev);
+            size_t free_b = 0;
+            size_t total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            info.gpu_available = true;
+            info.name = name ? name : "GPU";
+            info.description = desc ? desc : info.name;
+            info.free_bytes = free_b;
+            info.total_bytes = total_b;
+            break;
+        }
+    }
+    return info;
+}
+
+std::string TessLlamaEngine::probeGpuJson() const {
+    const TessGpuDeviceInfo gpu = probeGpuDevice();
+    const size_t free_mb = gpu.free_bytes / (1024ULL * 1024ULL);
+    const size_t total_mb = gpu.total_bytes / (1024ULL * 1024ULL);
+    std::ostringstream oss;
+    oss << "{"
+        << "\"gpuAvailable\":" << (gpu.gpu_available ? "true" : "false") << ","
+        << "\"deviceName\":\"" << escapeJson(gpu.name) << "\","
+        << "\"deviceDescription\":\"" << escapeJson(gpu.description) << "\","
+        << "\"freeMb\":" << free_mb << ","
+        << "\"totalMb\":" << total_mb << ","
+        << "\"backends\":\"" << escapeJson(loadedBackends()) << "\""
+        << "}";
+    return oss.str();
+}
+
+std::string TessLlamaEngine::backendStatusJson() const {
+    std::ostringstream oss;
+    oss << "{"
+        << "\"modelLoaded\":" << (status_.model_loaded ? "true" : "false") << ","
+        << "\"usingGpu\":" << (status_.using_gpu ? "true" : "false") << ","
+        << "\"activeBackend\":\"" << escapeJson(status_.active_backend) << "\","
+        << "\"gpuDeviceName\":\"" << escapeJson(status_.gpu_device_name) << "\","
+        << "\"gpuDeviceDesc\":\"" << escapeJson(status_.gpu_device_desc) << "\","
+        << "\"offloadedLayers\":" << status_.offloaded_layers << ","
+        << "\"totalLayers\":" << status_.total_layers << ","
+        << "\"requestedBackendMode\":" << status_.requested_backend_mode << ","
+        << "\"requestedGpuLayers\":" << status_.requested_gpu_layers << ","
+        << "\"fallbackReason\":\"" << escapeJson(status_.fallback_reason) << "\""
+        << "}";
+    return oss.str();
+}
+
+bool TessLlamaEngine::tryLoadWithParams(
+    const std::string& model_path,
+    int n_ctx,
+    int n_threads,
+    int n_batch,
+    bool force_cpu_devices,
+    int n_gpu_layers,
+    std::string& out_error
+) {
+    out_error.clear();
+    n_ctx_ = std::clamp(n_ctx, 512, 4096);
+    n_threads_ = std::clamp(n_threads, 1, 8);
+    n_batch_ = std::clamp(n_batch, 32, 512);
+
+    llama_model_params mparams = llama_model_default_params();
+    std::vector<ggml_backend_dev_t> cpu_devices;
+    if (force_cpu_devices) {
+        const size_t dev_count = ggml_backend_dev_count();
+        for (size_t i = 0; i < dev_count; ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) continue;
+            const enum ggml_backend_dev_type dtype = ggml_backend_dev_type(dev);
+            if (dtype == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                cpu_devices.push_back(dev);
+            }
+        }
+        if (!cpu_devices.empty()) {
+            cpu_devices.push_back(nullptr);
+            mparams.devices = cpu_devices.data();
+        }
+        mparams.n_gpu_layers = 0;
+    } else {
+        mparams.n_gpu_layers = std::max(0, n_gpu_layers);
+    }
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mparams.vocab_only = false;
+
+    model_ = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (!model_) {
+        out_error = "Failed to load GGUF model from " + model_path;
+        return false;
+    }
+
+    const int train_ctx = llama_model_n_ctx_train(model_);
+    if (train_ctx > 0 && n_ctx_ > train_ctx) {
+        n_ctx_ = train_ctx;
+    }
+
+    const bool gpu_active = !force_cpu_devices && n_gpu_layers > 0;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(n_ctx_);
+    cparams.n_batch = static_cast<uint32_t>(n_batch_);
+    cparams.n_ubatch = static_cast<uint32_t>(n_batch_);
+    cparams.n_seq_max = 1;
+    cparams.n_threads = n_threads_;
+    cparams.n_threads_batch = n_threads_;
+    cparams.offload_kqv = gpu_active;
+    cparams.op_offload = gpu_active;
+    cparams.no_perf = false;
+    // Keep abort_callback wired: executes during CPU prefill / CPU layers;
+    // GPU decode checks cancel_requested_ between every token in generateStream().
+    cparams.abort_callback = abortCheckCallback;
+    cparams.abort_callback_data = &cancel_requested_;
+
+    ctx_ = llama_init_from_model(model_, cparams);
+    if (!ctx_) {
+        out_error = "Failed to allocate llama_context (n_ctx=" + std::to_string(n_ctx_) +
+                    ", gpu_layers=" + std::to_string(gpu_active ? n_gpu_layers : 0) + ")";
+        llama_model_free(model_);
+        model_ = nullptr;
+        return false;
+    }
+
+    batch_ = llama_batch_ext_init(ctx_);
+    if (!batch_) {
+        out_error = "Failed to initialize llama_batch_ext";
+        llama_free(ctx_);
+        ctx_ = nullptr;
+        llama_model_free(model_);
+        model_ = nullptr;
+        return false;
+    }
+
+    tokens_in_kv_.clear();
+    cancel_requested_.store(false, std::memory_order_relaxed);
+    return true;
+}
+
+bool TessLlamaEngine::loadModel(
+    const std::string& model_path,
+    int n_ctx,
+    int n_threads,
+    int n_batch,
+    int backend_mode,
+    int n_gpu_layers
+) {
     last_error_.clear();
     if (!backend_initialized_) {
         initBackend("");
@@ -168,59 +357,59 @@ bool TessLlamaEngine::loadModel(const std::string& model_path, int n_ctx, int n_
 
     unloadModel();
 
-    n_ctx_ = std::clamp(n_ctx, 512, 4096);
-    n_threads_ = std::clamp(n_threads, 1, 8);
-    n_batch_ = std::clamp(n_batch, 32, 512);
+    status_ = TessBackendStatus{};
+    status_.requested_backend_mode = backend_mode;
+    status_.requested_gpu_layers = std::max(0, n_gpu_layers);
 
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0; // CPU-only to avoid GPU conflicts with Filament 1.70.0
-    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
-    mparams.vocab_only = false;
+    const TessGpuDeviceInfo gpu = probeGpuDevice();
+    status_.gpu_device_name = gpu.name;
+    status_.gpu_device_desc = gpu.description;
 
-    model_ = llama_model_load_from_file(model_path.c_str(), mparams);
-    if (!model_) {
-        last_error_ = "Failed to load GGUF model from " + model_path;
+    const auto mode = static_cast<ComputeBackendMode>(std::clamp(backend_mode, 0, 2));
+    const bool wants_gpu = (mode != ComputeBackendMode::CPU_ONLY) && (n_gpu_layers > 0);
+
+    std::string load_err;
+    bool loaded = false;
+    bool used_gpu = false;
+    int actual_requested_gpu_layers = 0;
+
+    if (wants_gpu && gpu.gpu_available) {
+        actual_requested_gpu_layers = std::max(0, n_gpu_layers);
+        loaded = tryLoadWithParams(model_path, n_ctx, n_threads, n_batch, false, actual_requested_gpu_layers, load_err);
+        if (loaded) {
+            used_gpu = true;
+        } else {
+            status_.fallback_reason = "Vulkan GPU load failed (" + load_err + "); recovered on CPU";
+            // Clean fallback to pure CPU devices.
+            loaded = tryLoadWithParams(model_path, n_ctx, n_threads, n_batch, true, 0, load_err);
+        }
+    } else {
+        if (mode == ComputeBackendMode::VULKAN_GPU && !gpu.gpu_available) {
+            status_.fallback_reason = "No Vulkan GPU device detected by ggml; running on CPU";
+        }
+        loaded = tryLoadWithParams(model_path, n_ctx, n_threads, n_batch, true, 0, load_err);
+    }
+
+    if (!loaded) {
+        last_error_ = load_err;
+        status_.model_loaded = false;
+        status_.using_gpu = false;
+        status_.active_backend = "Unavailable";
         return false;
     }
 
-    const int train_ctx = llama_model_n_ctx_train(model_);
-    if (train_ctx > 0 && n_ctx_ > train_ctx) {
-        n_ctx_ = train_ctx;
+    const int total_layers = std::max(0, static_cast<int>(llama_model_n_layer(model_)));
+    status_.model_loaded = true;
+    status_.total_layers = total_layers;
+    if (used_gpu && gpu.gpu_available && actual_requested_gpu_layers > 0) {
+        status_.using_gpu = true;
+        status_.offloaded_layers = std::min(total_layers, actual_requested_gpu_layers);
+        status_.active_backend = "Vulkan GPU (" + (gpu.description.empty() ? gpu.name : gpu.description) + ")";
+    } else {
+        status_.using_gpu = false;
+        status_.offloaded_layers = 0;
+        status_.active_backend = cpuBackendLabel();
     }
-
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(n_ctx_);
-    cparams.n_batch = static_cast<uint32_t>(n_batch_);
-    cparams.n_ubatch = static_cast<uint32_t>(n_batch_);
-    cparams.n_seq_max = 1;
-    cparams.n_threads = n_threads_;
-    cparams.n_threads_batch = n_threads_;
-    cparams.offload_kqv = false;
-    cparams.op_offload = false;
-    cparams.no_perf = false;
-    cparams.abort_callback = abortCheckCallback;
-    cparams.abort_callback_data = &cancel_requested_;
-
-    ctx_ = llama_init_from_model(model_, cparams);
-    if (!ctx_) {
-        last_error_ = "Failed to allocate llama_context (n_ctx=" + std::to_string(n_ctx_) + ")";
-        llama_model_free(model_);
-        model_ = nullptr;
-        return false;
-    }
-
-    batch_ = llama_batch_ext_init(ctx_);
-    if (!batch_) {
-        last_error_ = "Failed to initialize llama_batch_ext";
-        llama_free(ctx_);
-        ctx_ = nullptr;
-        llama_model_free(model_);
-        model_ = nullptr;
-        return false;
-    }
-
-    tokens_in_kv_.clear();
-    cancel_requested_.store(false, std::memory_order_relaxed);
     return true;
 }
 
@@ -239,6 +428,10 @@ void TessLlamaEngine::unloadModel() {
     }
     tokens_in_kv_.clear();
     cancel_requested_.store(false, std::memory_order_relaxed);
+    status_.model_loaded = false;
+    status_.using_gpu = false;
+    status_.offloaded_layers = 0;
+    status_.total_layers = 0;
 }
 
 void TessLlamaEngine::shutdown() {
@@ -291,8 +484,13 @@ std::string TessLlamaEngine::loadedBackends() const {
         oss << " [devices: ";
         for (size_t i = 0; i < dev_count; ++i) {
             if (i > 0) oss << ", ";
-            const char* name = ggml_backend_dev_name(ggml_backend_dev_get(i));
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const char* name = ggml_backend_dev_name(dev);
+            const char* desc = ggml_backend_dev_description(dev);
             oss << (name ? name : "unknown");
+            if (desc && desc[0] != '\0' && std::strcmp(desc, name ? name : "") != 0) {
+                oss << "(" << desc << ")";
+            }
         }
         oss << "]";
     }
@@ -372,7 +570,6 @@ TessGenerationStats TessLlamaEngine::generateStream(
     }
     stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
-    // Longest-common-prefix KV cache reuse (leave >= 1 token so logits are computed for the final prompt token).
     size_t common_len = 0;
     const size_t max_common = std::min(tokens_in_kv_.size(), prompt_tokens.size());
     while (common_len < max_common && tokens_in_kv_[common_len] == prompt_tokens[common_len]) {
@@ -400,7 +597,6 @@ TessGenerationStats TessLlamaEngine::generateStream(
 
     const auto t_start = SteadyClock::now();
 
-    // Decode uncached prompt suffix in chunks of n_batch_.
     const size_t prompt_len = prompt_tokens.size();
     for (size_t offset = common_len; offset < prompt_len; offset += static_cast<size_t>(n_batch_)) {
         if (cancel_requested_.load(std::memory_order_relaxed)) {
@@ -429,7 +625,6 @@ TessGenerationStats TessLlamaEngine::generateStream(
     const auto t_prompt_done = SteadyClock::now();
     stats.prompt_eval_ms = elapsedMs(t_start, t_prompt_done);
 
-    // Configure sampler chain.
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
     const int safe_top_k = std::max(1, top_k);
@@ -437,7 +632,6 @@ TessGenerationStats TessLlamaEngine::generateStream(
     const float safe_temp = std::clamp(temperature, 0.0f, 2.0f);
     const float safe_penalty = std::max(1.0f, repeat_penalty);
 
-    // Seed RNG once per turn for natural, non-repetitive phrasing.
     std::random_device rd;
     const uint32_t seed = static_cast<uint32_t>(rd());
 
@@ -503,7 +697,6 @@ TessGenerationStats TessLlamaEngine::generateStream(
                 break;
             }
 
-            // Hold back only potential stop-string prefixes or incomplete trailing UTF-8 sequences.
             size_t hold = longestStopPrefixLen(pending_buf);
             const size_t utf8_hold = trailingIncompleteUtf8Len(pending_buf);
             if (utf8_hold > hold) {
@@ -519,7 +712,6 @@ TessGenerationStats TessLlamaEngine::generateStream(
             }
         }
 
-        // Feed generated token back into KV cache for the next step.
         std::vector<int32_t> one = { next_tok };
         const int next_pos = static_cast<int>(tokens_in_kv_.size());
         if (!decodeBatchRange(one, next_pos, 1, true)) {
@@ -564,15 +756,15 @@ bool TessLlamaEngine::isValidUtf8(const std::string& s) {
             ++i;
         } else if ((c & 0xE0) == 0xC0) {
             if (i + 1 >= n || (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80) return false;
-            if (c < 0xC2) return false; // overlong
+            if (c < 0xC2) return false;
             i += 2;
         } else if ((c & 0xF0) == 0xE0) {
             if (i + 2 >= n) return false;
             const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
             const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
             if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return false;
-            if (c == 0xE0 && c1 < 0xA0) return false; // overlong
-            if (c == 0xED && c1 >= 0xA0) return false; // UTF-16 surrogate
+            if (c == 0xE0 && c1 < 0xA0) return false;
+            if (c == 0xED && c1 >= 0xA0) return false;
             i += 3;
         } else if ((c & 0xF8) == 0xF0) {
             if (i + 3 >= n) return false;
@@ -580,8 +772,8 @@ bool TessLlamaEngine::isValidUtf8(const std::string& s) {
             const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
             const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
             if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return false;
-            if (c == 0xF0 && c1 < 0x90) return false; // overlong
-            if (c > 0xF4 || (c == 0xF4 && c1 > 0x8F)) return false; // > U+10FFFF
+            if (c == 0xF0 && c1 < 0x90) return false;
+            if (c > 0xF4 || (c == 0xF4 && c1 > 0x8F)) return false;
             i += 4;
         } else {
             return false;
@@ -623,7 +815,6 @@ std::string TessLlamaEngine::sanitizeUtf8(const std::string& s) {
             out.append(s, i, 4);
             i += 4;
         } else {
-            // Skip invalid byte rather than crashing JNI NewStringUTF
             ++i;
         }
     }

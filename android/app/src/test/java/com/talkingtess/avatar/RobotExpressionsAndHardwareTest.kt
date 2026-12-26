@@ -103,10 +103,15 @@ class RobotExpressionsAndHardwareTest {
         disconnected.enabled = true
         assertNull(disconnected.maybeSendPose(AvatarPose(), RobotExpression.LISTENING, nowMs = 100L))
 
-        // Connected transport applies deadband + rate limiting
+        // Connected transport blocks live movement until calibrated AND armed
         val transport = FakeBleTransport()
         val bridge = HeadActuatorBridge(transport, minDeltaDeg = 1.5f, minIntervalMs = 50L)
         bridge.enabled = true
+        assertNull("Uncalibrated/unarmed bridge must block live pose", bridge.maybeSendPose(AvatarPose(), RobotExpression.LISTENING, nowMs = 100L))
+        bridge.calibration = com.talkingtess.avatar.hardware.ServoCalibrationConfig(
+            isCalibrated = true,
+            liveMovementArmed = true,
+        )
         assertNotNull(bridge.maybeSendPose(AvatarPose(), RobotExpression.LISTENING, nowMs = 100L))
         assertNull("Rate limit should suppress immediate next frame", bridge.maybeSendPose(AvatarPose(), RobotExpression.SURPRISE, nowMs = 120L))
         assertNull("Deadband should suppress unchanged pose", bridge.maybeSendPose(AvatarPose(), RobotExpression.LISTENING, nowMs = 200L))

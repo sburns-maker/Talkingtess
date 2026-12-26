@@ -59,15 +59,28 @@ int main(int argc, char** argv) {
         std::cerr << "FAIL initBackend: " << engine.lastError() << "\n";
         return 1;
     }
+    const auto gpu = engine.probeGpuDevice();
+    const std::string gpuJson = engine.probeGpuJson();
     std::cout << "Backends: " << engine.loadedBackends() << "\n";
+    std::cout << "GPU probe: " << gpuJson << "\n";
+    // Host test builds with GGML_VULKAN=OFF, so probe must honestly report gpu_available=false.
+    assert(!gpu.gpu_available);
+    assert(gpuJson.find("\"gpuAvailable\":false") != std::string::npos);
 
     const long rss_before = readRssMb();
-    if (!engine.loadModel(model_path, 2048, 4, 256)) {
+    if (!engine.loadModel(model_path, 2048, 4, 256, static_cast<int>(tess::ComputeBackendMode::VULKAN_GPU), 99)) {
         std::cerr << "FAIL loadModel: " << engine.lastError() << "\n";
         return 1;
     }
+    const auto st = engine.backendStatus();
+    std::cout << "Backend status: " << engine.backendStatusJson() << "\n";
+    // Even when VULKAN_GPU was requested, host has no GPU so it must recover to CPU and never fake GPU status.
+    assert(st.model_loaded);
+    assert(!st.using_gpu);
+    assert(st.offloaded_layers == 0);
+    assert(!st.fallback_reason.empty());
     const long rss_loaded = readRssMb();
-    std::cout << "Loaded model ok. RSS before=" << rss_before << "MB loaded=" << rss_loaded << "MB\n";
+    std::cout << "Loaded model ok (CPU fallback verified). RSS before=" << rss_before << "MB loaded=" << rss_loaded << "MB\n";
 
     // Turn 1: greeting
     const std::string p1 = buildQwenPrompt(

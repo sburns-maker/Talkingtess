@@ -26,13 +26,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,33 +83,81 @@ private val FaceCyan = Color(0xFF64F2DE)
 private val FaceIce = Color(0xFFC7FFF6)
 private val FaceDark = Color(0xFF071019)
 
-/** Mini Tess's lightweight vector robot screen; optimized for Galaxy S20 FE and Galaxy Z Fold 6. */
+private enum class RobotSheet {
+    NONE,
+    CHAT,
+    MEMORY,
+    VOICE,
+    MODELS,
+    SETTINGS,
+}
+
+/**
+ * Mini Tess v2.8.0 primary experience (legacy 3D human avatar retired).
+ * Features expressive vector eyes with specular gaze depth glints, Duchenne smile / skeptical
+ * lower-lid squints, organic idle micro-behaviors, opt-in local face tracking, live verified
+ * voice status, and direct access to Chat, Memory, Voice Manager, Model Manager & Hardware Settings.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RobotFaceScreen(
     viewModel: TessViewModel,
     onTalk: () -> Unit,
     onArm: () -> Unit,
-    onExit: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsState()
     val latencySummary by viewModel.latencySummary.collectAsState()
     val reflexProgress by viewModel.reflexCacheProgress.collectAsState()
+    val activeVoice by viewModel.activeVoiceState.collectAsState()
+    val trackedFace by viewModel.trackedFace.collectAsState()
+    val modelDownloads by viewModel.modelDownloadStates.collectAsState()
+    val voiceDownloads by viewModel.voiceDownloadStates.collectAsState()
+
     val latestPhase by rememberUpdatedState(state.phase)
     val latestExpression by rememberUpdatedState(state.robotExpression)
+    val latestTrackedFace by rememberUpdatedState(trackedFace)
+    val latestFaceTrackEnabled by rememberUpdatedState(state.settings.faceTrackingEnabled)
+    val latestSarcasm by rememberUpdatedState(state.settings.sarcasmLevel)
+
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     var frontCamera by remember { mutableStateOf(true) }
     var companionSettings by remember { mutableStateOf(false) }
+    var activeSheet by remember { mutableStateOf(RobotSheet.NONE) }
 
     val cameraGranted = {
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
+    var pendingEnableFaceTrack by remember { mutableStateOf(false) }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) viewModel.dismissError()
+        if (granted) {
+            viewModel.dismissError()
+            if (pendingEnableFaceTrack) {
+                viewModel.updateSettings(state.settings.copy(faceTrackingEnabled = true))
+            }
+        }
+        pendingEnableFaceTrack = false
     }
     val look: () -> Unit = {
         if (cameraGranted()) viewModel.requestRobotLook()
-        else cameraPermission.launch(Manifest.permission.CAMERA)
+        else {
+            pendingEnableFaceTrack = false
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // Opt-in local-only face tracking lifecycle binding (automatically pauses when looking or sleeping).
+    val wantFaceTrack = state.settings.faceTrackingEnabled &&
+        state.robotLookRequest == 0L &&
+        state.robotExpression != RobotExpression.SLEEP &&
+        cameraGranted()
+    DisposableEffect(wantFaceTrack, frontCamera, owner) {
+        if (wantFaceTrack) {
+            viewModel.faceTracker.start(owner, frontCamera)
+        } else {
+            viewModel.faceTracker.stop()
+        }
+        onDispose { viewModel.faceTracker.stop() }
     }
 
     LaunchedEffect(state.robotLookRequest) {
@@ -117,11 +169,11 @@ fun RobotFaceScreen(
                 @Suppress("DEPRECATION")
                 val rotation = (context as? Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
                 RobotVision.labels(context, owner, frontCamera, rotation)
-            } catch (e: TimeoutCancellationException) {
+            } catch (_: TimeoutCancellationException) {
                 null
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
             viewModel.completeRobotPresence(id, labels)
@@ -135,11 +187,11 @@ fun RobotFaceScreen(
             @Suppress("DEPRECATION")
             val rotation = (context as? Activity)?.windowManager?.defaultDisplay?.rotation ?: Surface.ROTATION_0
             RobotVision.look(context, owner, frontCamera, rotation)
-        } catch (e: TimeoutCancellationException) {
+        } catch (_: TimeoutCancellationException) {
             "My camera took too long. Try again."
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             "I couldn't get a clear camera view. Check the camera and try again."
         }
         viewModel.completeRobotLook(id, reply)
@@ -150,7 +202,7 @@ fun RobotFaceScreen(
     var exprStartElapsed by remember { mutableFloatStateOf(0f) }
     var lastTrackedExpr by remember { mutableStateOf(RobotExpression.NEUTRAL) }
 
-    // Frame-clock driven (~30 FPS) reusing the shared rig + coordinated expressions.
+    // Frame-clock driven (~30 FPS) reusing the shared rig + organic idle micro-behaviors + face tracking.
     LaunchedEffect(viewModel) {
         var previous = 0L
         while (isActive) {
@@ -169,7 +221,18 @@ fun RobotFaceScreen(
                     val exprAge = (elapsed - exprStartElapsed).coerceAtLeast(0f)
                     val rigPose = viewModel.stepAnimationFrame(dt)
                     viewModel.pushActuatorPose(rigPose, curExpr)
-                    face = RobotFacePose.from(rigPose, latestPhase, curExpr, exprAge)
+                    val tf = latestTrackedFace
+                    face = RobotFacePose.from(
+                        pose = rigPose,
+                        phase = latestPhase,
+                        expression = curExpr,
+                        expressionAgeSec = exprAge,
+                        elapsedSec = elapsed,
+                        faceTrackX = tf.normX,
+                        faceTrackY = tf.normY,
+                        faceTrackDetected = latestFaceTrackEnabled && tf.detected,
+                        sarcasmLevel = latestSarcasm,
+                    )
                 }
             }
         }
@@ -288,6 +351,64 @@ fun RobotFaceScreen(
         )
     }
 
+    if (activeSheet != RobotSheet.NONE) {
+        ModalBottomSheet(
+            onDismissRequest = { activeSheet = RobotSheet.NONE },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Color(0xFF0A111A),
+        ) {
+            when (activeSheet) {
+                RobotSheet.CHAT -> ChatAndHistorySheet(
+                    viewModel = viewModel,
+                    onDismiss = { activeSheet = RobotSheet.NONE },
+                )
+                RobotSheet.MEMORY -> MemoryNotesSheet(
+                    viewModel = viewModel,
+                    onDismiss = { activeSheet = RobotSheet.NONE },
+                )
+                RobotSheet.VOICE -> VoiceManagerSheet(
+                    engineMode = state.settings.voiceEngineMode,
+                    selectedPackId = state.settings.selectedVoicePackId,
+                    selectedVoiceId = state.settings.selectedVoiceId,
+                    speechSpeed = state.settings.speechSpeed,
+                    downloadStates = voiceDownloads,
+                    totalStorageBytes = viewModel.voiceStorageUsedBytes(),
+                    deviceSnapshot = viewModel.deviceSnapshot(),
+                    onSelectEngineMode = viewModel::selectVoiceEngineMode,
+                    onSelectPack = viewModel::selectVoicePack,
+                    onSelectVoice = viewModel::selectVoicePreset,
+                    onSpeedChange = viewModel::setSpeechSpeed,
+                    onPreviewVoice = viewModel::previewVoice,
+                    onStartOrResume = viewModel::startOrResumeVoiceDownload,
+                    onPause = viewModel::pauseVoiceDownload,
+                    onDelete = viewModel::deleteVoicePack,
+                )
+                RobotSheet.MODELS -> ModelManagerSheet(
+                    selectedModelId = state.settings.selectedModelId,
+                    downloadStates = modelDownloads,
+                    totalStorageBytes = viewModel.modelStorageUsedBytes(),
+                    deviceSnapshot = viewModel.deviceSnapshot(),
+                    onSelectModel = viewModel::selectLocalModel,
+                    onStartOrResume = viewModel::startOrResumeModelDownload,
+                    onPause = viewModel::pauseModelDownload,
+                    onDelete = viewModel::deleteLocalModel,
+                )
+                RobotSheet.SETTINGS -> RobotSettingsAndDiagnosticsSheet(
+                    viewModel = viewModel,
+                    onOpenModelManager = { activeSheet = RobotSheet.MODELS },
+                    onOpenVoiceManager = { activeSheet = RobotSheet.VOICE },
+                    onRequestCameraPermission = {
+                        pendingEnableFaceTrack = true
+                        cameraPermission.launch(Manifest.permission.CAMERA)
+                    },
+                    cameraGranted = cameraGranted(),
+                    onDismiss = { activeSheet = RobotSheet.NONE },
+                )
+                RobotSheet.NONE -> Unit
+            }
+        }
+    }
+
     val accent = when {
         face.sleeping -> Color(0xFF396D76)
         state.phase == ConversationPhase.LISTENING -> Color(0xFFA8FDC2)
@@ -303,34 +424,44 @@ fun RobotFaceScreen(
             .fillMaxSize()
             .background(FaceDark)
             .windowInsetsPadding(WindowInsets.displayCutout)
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(horizontal = 14.dp, vertical = 6.dp),
     ) {
         val isInnerFold = DeviceProfile.isFoldableInnerDisplay(maxWidth.value.toInt(), maxHeight.value.toInt())
-        val sidePadding = if (isInnerFold) 32.dp else 0.dp
+        val sidePadding = if (isInnerFold) 28.dp else 0.dp
 
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = sidePadding)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text("T E S S", color = FaceIce, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                Spacer(Modifier.width(4.dp))
+                Text("T E S S", color = FaceIce, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Spacer(Modifier.width(6.dp))
                 TextButton(onClick = { companionSettings = true }) {
-                    Text(if (state.robotCompanion) "Companion on" else "Companion")
+                    Text(if (state.robotCompanion) "Companion●" else "Companion", fontSize = 12.sp)
                 }
+                TextButton(onClick = { activeSheet = RobotSheet.VOICE }) {
+                    Text(
+                        text = activeVoice.shortPillLabel(),
+                        color = if (activeVoice.isFallbackToAndroid) Color(0xFFFFCF70) else FaceCyan,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
+                }
+                TextButton(onClick = { activeSheet = RobotSheet.CHAT }) { Text("Chat", fontSize = 12.sp) }
+                TextButton(onClick = { activeSheet = RobotSheet.MEMORY }) { Text("Memory", fontSize = 12.sp) }
+                TextButton(onClick = { activeSheet = RobotSheet.SETTINGS }) { Text("Settings", fontSize = 12.sp) }
                 latencySummary.latest?.let { m ->
                     Text(
                         text = m.shortBadge(),
                         color = accent.copy(alpha = 0.72f),
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         maxLines = 1,
-                        modifier = Modifier.padding(start = 6.dp),
+                        modifier = Modifier.padding(horizontal = 4.dp),
                     )
                 }
-                Spacer(Modifier.weight(1f))
-                Text(phaseLabel, color = accent, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onExit) { Text("Exit robot") }
+                Spacer(Modifier.width(8.dp))
+                Text(phaseLabel, color = accent, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
             Canvas(
@@ -342,7 +473,7 @@ fun RobotFaceScreen(
             ) {
                 val unit = minOf(size.width / (if (isInnerFold) 620f else 720f), size.height / 300f)
                 val motion = if (state.settings.reducedMotion) 0f else 1f
-                val driftRate = if (face.sleeping) 0.14f else 1.3f
+                val driftRate = if (face.sleeping) 0.14f else 1.25f
                 val cx = size.width / 2f + sin(elapsed * 0.11f) * 6f * unit * motion
                 val cy = size.height / 2f + sin(elapsed * driftRate) * (if (face.sleeping) 5f else 3f) * unit * motion
                 val eyeY = cy - 35f * unit
@@ -359,10 +490,11 @@ fun RobotFaceScreen(
                 val sleep = face.sleeping
 
                 for (side in listOf(-1, 1)) {
-                    val x = cx + side * 138f * unit + face.gazeX * (if (eyeRoll) 22f else 16f) * unit * motion
+                    val x = cx + side * 138f * unit + face.gazeX * (if (eyeRoll) 24f else 18f) * unit * motion
                     val y = eyeY + face.gazeY * (if (eyeRoll) -18f else -10f) * unit * motion
                     val blink = if (side == -1) face.blinkLeft else face.blinkRight
                     val droop = if (side == -1) face.upperLidDroopLeft else face.upperLidDroopRight
+                    val lowerLift = if (side == -1) face.lowerLidLiftLeft else face.lowerLidLiftRight
 
                     if (sleep) {
                         val closed = Path().apply {
@@ -375,44 +507,63 @@ fun RobotFaceScreen(
                     }
 
                     val baseHeight = when {
-                        surprised -> 126f
+                        surprised -> 128f
                         listen -> 118f
-                        amused -> 82f
+                        amused -> 88f
                         bored -> 96f
-                        empathy -> 91f
-                        else -> 104f
+                        empathy -> 92f
+                        else -> 106f
                     }
-                    val openFactor = ((1f - blink * 0.94f) * (1f - droop * 0.65f)).coerceIn(0.08f, 1f)
-                    val w = 112f * unit
+                    val openFactor = ((1f - blink * 0.94f) * (1f - droop * 0.58f)).coerceIn(0.08f, 1f)
+                    val w = 114f * unit
                     val h = (baseHeight * openFactor).coerceAtLeast(8f) * unit
                     val top = Offset(x - w / 2f, y - h / 2f)
 
-                    // Subtle halo (reacts slightly to live mic RMS while listening)
-                    val haloExtra = if (listen) state.micLevel * 12f * unit else 0f
+                    // Reactive ambient glow halo (expands softly with mic RMS while listening)
+                    val haloExtra = if (listen) state.micLevel * 14f * unit else 0f
                     drawRoundRect(
-                        accent.copy(alpha = if (bored) 0.05f else 0.09f),
-                        top - Offset(12f * unit + haloExtra, 12f * unit + haloExtra),
-                        Size(w + 24f * unit + haloExtra * 2f, h + 24f * unit + haloExtra * 2f),
-                        CornerRadius(42f * unit),
+                        accent.copy(alpha = if (bored) 0.05f else 0.11f),
+                        top - Offset(14f * unit + haloExtra, 14f * unit + haloExtra),
+                        Size(w + 28f * unit + haloExtra * 2f, h + 28f * unit + haloExtra * 2f),
+                        CornerRadius(44f * unit),
                     )
                     drawRoundRect(
                         brush = Brush.verticalGradient(listOf(FaceIce, accent), y - h / 2f, y + h / 2f),
                         topLeft = top,
                         size = Size(w, h),
-                        cornerRadius = CornerRadius(minOf(h / 2f, 34f * unit)),
+                        cornerRadius = CornerRadius(minOf(h / 2f, 36f * unit)),
                     )
 
-                    // Dark upper eyelid mask for skepticism / eye roll / boredom
-                    if (droop > 0.18f) {
+                    // Specular gaze glint / depth highlight inside eye (tracks user when face tracking enabled)
+                    if (h > 26f * unit) {
+                        val glintR = minOf(w, h) * 0.14f
+                        val gx = x + face.pupilOffsetX * (w * 0.24f) - w * 0.14f
+                        val gy = y + face.pupilOffsetY * (h * 0.20f) - h * 0.16f
+                        drawCircle(
+                            color = Color.White.copy(alpha = if (bored) 0.28f else 0.55f),
+                            radius = glintR,
+                            center = Offset(gx, gy),
+                        )
+                        drawCircle(
+                            color = FaceDark.copy(alpha = 0.20f),
+                            radius = glintR * 1.4f,
+                            center = Offset(
+                                x + face.pupilOffsetX * (w * 0.22f),
+                                y + face.pupilOffsetY * (h * 0.18f),
+                            ),
+                        )
+                    }
+
+                    // Upper eyelid mask for skepticism / eye roll / boredom
+                    if (droop > 0.16f) {
                         val lidHeight = (h * (droop * 0.56f)).coerceAtMost(h * 0.62f)
                         drawRect(
                             color = FaceDark,
                             topLeft = Offset(top.x - 4f * unit, top.y - 4f * unit),
                             size = Size(w + 8f * unit, lidHeight),
                         )
-                        // Subtle flat lid rim line
                         drawLine(
-                            color = accent.copy(alpha = 0.85f),
+                            color = accent.copy(alpha = 0.88f),
                             start = Offset(top.x, top.y + lidHeight - 2f * unit),
                             end = Offset(top.x + w, top.y + lidHeight - 2f * unit),
                             strokeWidth = 5f * unit,
@@ -420,9 +571,27 @@ fun RobotFaceScreen(
                         )
                     }
 
+                    // Lower eyelid Duchenne smile / skeptical squint curve
+                    if (lowerLift > 0.12f && h > 22f * unit) {
+                        val liftPx = (h * (lowerLift * 0.42f)).coerceAtMost(h * 0.40f)
+                        val lowerMask = Path().apply {
+                            moveTo(top.x - 4f * unit, top.y + h + 4f * unit)
+                            lineTo(top.x - 4f * unit, top.y + h - liftPx * 0.45f)
+                            quadraticTo(
+                                x,
+                                top.y + h - liftPx * 1.45f,
+                                top.x + w + 4f * unit,
+                                top.y + h - liftPx * 0.45f,
+                            )
+                            lineTo(top.x + w + 4f * unit, top.y + h + 4f * unit)
+                            close()
+                        }
+                        drawPath(lowerMask, FaceDark)
+                    }
+
                     if (blink < 0.75f) {
                         val tilt = if (side == -1) face.browTiltLeft else face.browTiltRight
-                        val browBaseY = eyeY - (if (surprised) 96f else 80f) * unit
+                        val browBaseY = eyeY - (if (surprised) 98f else 82f) * unit
                         val archLift = when {
                             skeptic && side == 1 -> 34f
                             skeptic && side == -1 -> 2f
@@ -440,7 +609,7 @@ fun RobotFaceScreen(
                                 browBaseY + (-tilt * 16f + if (empathy) -side * 5f else 0f) * unit,
                             )
                         }
-                        drawPath(brow, accent.copy(alpha = if (bored) 0.50f else 0.72f), style = Stroke(6f * unit, cap = StrokeCap.Round))
+                        drawPath(brow, accent.copy(alpha = if (bored) 0.50f else 0.74f), style = Stroke(6f * unit, cap = StrokeCap.Round))
                     }
                 }
 
@@ -510,7 +679,16 @@ fun RobotFaceScreen(
                 }
             }
 
-            if (state.errorBanner != null) {
+            if (activeVoice.isFallbackToAndroid && activeVoice.fallbackWarning != null) {
+                Text(
+                    activeVoice.fallbackWarning.orEmpty(),
+                    color = Color(0xFFFFCF70),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 11.sp,
+                    modifier = Modifier.align(Alignment.CenterHorizontally).clickable { activeSheet = RobotSheet.VOICE },
+                )
+            } else if (state.errorBanner != null) {
                 Text(
                     state.errorBanner.orEmpty(),
                     color = Color(0xFFFFB4AB),

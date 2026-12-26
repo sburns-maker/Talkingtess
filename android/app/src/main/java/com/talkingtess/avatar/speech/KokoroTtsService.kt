@@ -30,11 +30,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Offline Kokoro 82M neural TTS service backed by sherpa-onnx v2.0.4 (static ONNX Runtime).
- *  - Serializes load/unload/synthesis on a single daemon thread ("tess-kokoro-tts")
- *  - Keeps weights warm across turns; only reloads when pack, accent (US<->UK lexicon), or TN FST changes
- *  - Coordinates thread budget with OnDeviceLlmService via CpuWorkloadCoordinator
- *  - Cancels active synthesis cleanly via sherpa-onnx progress callback returning 0
- *  - Unloads weights after 120 s in background or immediately on critical memory pressure
+ * v2.8.0 improvements:
+ *  - Auto-heals missing pack selection (prefers installed Studio FP32 over missing INT8)
+ *  - Keeps Studio FP32 warm across brief screen locks (no unload on UI_HIDDEN when RAM permits)
+ *  - Reloads automatically when CPU thread budget expands by >=2 threads (never stuck at 1-2 threads)
+ *  - Supports optional ONNX XNNPACK provider with automatic fallback to CPU multi-thread
+ *  - Records verified active pack, voice ID, speaker sid, speed, provider, and RTF
  */
 class KokoroTtsService(
     context: Context,
@@ -43,7 +44,7 @@ class KokoroTtsService(
     private val coordinator: CpuWorkloadCoordinator,
 ) : NeuralTtsEngine {
     companion object {
-        private const val IDLE_UNLOAD_DELAY_MS = 120_000L
+        private const val IDLE_UNLOAD_DELAY_MS = 180_000L
 
         private val nativeAvailable: Boolean
         private val nativeLoadError: String?
@@ -63,12 +64,23 @@ class KokoroTtsService(
             nativeAvailable = ok
             nativeLoadError = err
         }
+
+        /** Pure helper: resolves requested pack if ready, else best installed pack (preferring Studio FP32). */
+        fun resolveBestReadyPackId(
+            requestedPackId: String,
+            installedPackIds: Set<String>,
+        ): String? {
+            if (requestedPackId in installedPackIds) return requestedPackId
+            if (KokoroVoiceCatalog.STUDIO_FP32.id in installedPackIds) return KokoroVoiceCatalog.STUDIO_FP32.id
+            if (KokoroVoiceCatalog.COMPACT_INT8.id in installedPackIds) return KokoroVoiceCatalog.COMPACT_INT8.id
+            return installedPackIds.firstOrNull()
+        }
     }
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tess-kokoro-tts").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY - 1
+            priority = Thread.NORM_PRIORITY
         }
     }
     private val ttsDispatcher: CoroutineDispatcher = executor.asCoroutineDispatcher()
@@ -90,6 +102,12 @@ class KokoroTtsService(
     @Volatile
     private var loadedThreads: Int = 0
 
+    @Volatile
+    private var loadedProvider: String = KokoroOnnxProvider.CPU.onnxName
+
+    @Volatile
+    private var configuredProvider: KokoroOnnxProvider = KokoroOnnxProvider.CPU
+
     private var idleUnloadRunnable: Runnable? = null
 
     private val _stats = MutableStateFlow(
@@ -100,25 +118,40 @@ class KokoroTtsService(
     )
     override val stats: StateFlow<NeuralTtsStats> = _stats.asStateFlow()
 
+    fun configureProvider(provider: KokoroOnnxProvider) {
+        configuredProvider = provider
+    }
+
     override fun isPackReady(packId: String): Boolean {
         return nativeAvailable && downloadManager.getInstalledPackDir(packId) != null
     }
 
+    override fun findBestReadyPackId(preferredPackId: String): String? {
+        if (!nativeAvailable) return null
+        val installed = KokoroVoiceCatalog.PACKS
+            .filter { downloadManager.getInstalledPackDir(it.id) != null }
+            .map { it.id }
+            .toSet()
+        return resolveBestReadyPackId(preferredPackId, installed)
+    }
+
     fun syncCatalogStatus(selectedPackId: String, selectedVoiceId: String) {
         if (!nativeAvailable) return
+        val effectivePackId = findBestReadyPackId(selectedPackId) ?: selectedPackId
         val voice = KokoroVoiceCatalog.findVoiceById(selectedVoiceId)
-        val pack = KokoroVoiceCatalog.findPackById(selectedPackId)
-        val ready = downloadManager.getInstalledPackDir(selectedPackId) != null
+        val pack = KokoroVoiceCatalog.findPackById(effectivePackId)
+        val ready = downloadManager.getInstalledPackDir(effectivePackId) != null
         _stats.update { prev ->
             if (prev.status == NeuralTtsStatus.LOADING || prev.status == NeuralTtsStatus.SYNTHESIZING) {
                 prev
             } else {
-                val isLoadedHere = offlineTts != null && loadedPackId == selectedPackId
+                val isLoadedHere = offlineTts != null && loadedPackId == effectivePackId
                 prev.copy(
                     activePackId = if (isLoadedHere) loadedPackId else prev.activePackId,
                     activePackName = pack.displayName,
                     activeVoiceId = voice.id,
                     activeVoiceName = "${voice.displayName} (${voice.accent.label})",
+                    activeSpeakerSid = voice.sid,
                     hasEnglishTn = downloadManager.getEnglishTnPathOrNull() != null,
                     status = when {
                         isLoadedHere -> NeuralTtsStatus.READY
@@ -158,12 +191,17 @@ class KokoroTtsService(
     }
 
     override fun onTrimMemory(level: Int) {
-        @Suppress("DEPRECATION")
+        val snap = resourceMonitor.snapshot()
+        // v2.8.0: Keep Kokoro Studio FP32 warm across UI_HIDDEN when memory is healthy;
+        // unload only on genuine RAM pressure.
         val critical = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
-        if (critical && offlineTts != null) {
-            TessDiagnostics.record("KOKORO", "onTrimMemory(level=$level) — unloading voice model to free RAM")
+        val lowAndTight = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && snap.availableRamMb in 1L..700L
+        if ((critical || lowAndTight) && offlineTts != null) {
+            TessDiagnostics.record(
+                "KOKORO",
+                "onTrimMemory(level=$level, avail=${snap.availableRamMb}MB) — unloading voice model to free RAM"
+            )
             unloadModel()
         }
     }
@@ -171,6 +209,10 @@ class KokoroTtsService(
     private fun scheduleIdleUnload() {
         cancelIdleUnload()
         if (offlineTts == null) return
+        val snap = resourceMonitor.snapshot()
+        if (snap.totalRamMb >= 9_500L && snap.availableRamMb >= 2_500L) {
+            return
+        }
         val r = Runnable {
             idleUnloadRunnable = null
             TessDiagnostics.record("KOKORO", "Idle background timeout (${IDLE_UNLOAD_DELAY_MS / 1000}s) — unloading voice model")
@@ -187,18 +229,17 @@ class KokoroTtsService(
 
     fun prewarmPack(packId: String, voiceId: String) {
         if (!nativeAvailable) return
-        val spec = KokoroVoiceCatalog.findPackById(packId)
+        val resolvedId = findBestReadyPackId(packId) ?: return
+        val spec = KokoroVoiceCatalog.findPackById(resolvedId)
         val voice = KokoroVoiceCatalog.findVoiceById(voiceId)
         val packDir = downloadManager.getInstalledPackDir(spec.id) ?: return
         cancelIdleUnload()
         executor.execute {
             runCatching {
-                Thread.currentThread().priority =
-                    if (coordinator.isRobotHeadlessMode()) Thread.NORM_PRIORITY else Thread.NORM_PRIORITY - 1
                 val snap = resourceMonitor.snapshot()
                 val targetThreads = coordinator.recommendTtsThreads(snap)
                 val tnPath = downloadManager.getEnglishTnPathOrNull().orEmpty()
-                ensureLoadedOnWorker(spec, packDir, voice, tnPath, targetThreads)
+                ensureLoadedOnWorker(spec, packDir, voice, tnPath, targetThreads, configuredProvider.onnxName)
             }.onFailure { err ->
                 TessDiagnostics.record("KOKORO-WARN", "Prewarm skipped: ${err.message}")
             }
@@ -219,7 +260,11 @@ class KokoroTtsService(
             return null
         }
 
-        val spec = KokoroVoiceCatalog.findPackById(packId)
+        val resolvedPackId = findBestReadyPackId(packId) ?: run {
+            _stats.update { it.copy(status = NeuralTtsStatus.NO_MODEL, lastError = "No Kokoro voice pack installed") }
+            return null
+        }
+        val spec = KokoroVoiceCatalog.findPackById(resolvedPackId)
         val voice = KokoroVoiceCatalog.findVoiceById(voiceId)
         val packDir = downloadManager.getInstalledPackDir(spec.id) ?: return null
         val safeSpeed = KokoroVoiceCatalog.clampSpeed(speed)
@@ -231,14 +276,12 @@ class KokoroTtsService(
                 throw CancellationException("Kokoro synthesis cancelled before start")
             }
 
-            Thread.currentThread().priority =
-                if (coordinator.isRobotHeadlessMode()) Thread.NORM_PRIORITY else Thread.NORM_PRIORITY - 1
             coordinator.setTtsSynthesizing(true)
             try {
                 val snap = resourceMonitor.snapshot()
                 val targetThreads = coordinator.recommendTtsThreads(snap)
                 val tnPath = downloadManager.getEnglishTnPathOrNull().orEmpty()
-                val tts = ensureLoadedOnWorker(spec, packDir, voice, tnPath, targetThreads)
+                val tts = ensureLoadedOnWorker(spec, packDir, voice, tnPath, targetThreads, configuredProvider.onnxName)
 
                 _stats.update {
                     it.copy(
@@ -246,6 +289,9 @@ class KokoroTtsService(
                         activePackName = spec.displayName,
                         activeVoiceId = voice.id,
                         activeVoiceName = "${voice.displayName} (${voice.accent.label})",
+                        activeSpeakerSid = voice.sid,
+                        appliedSpeed = safeSpeed,
+                        onnxProvider = loadedProvider,
                         status = NeuralTtsStatus.SYNTHESIZING,
                         activeThreads = loadedThreads,
                         hasEnglishTn = tnPath.isNotEmpty(),
@@ -254,7 +300,7 @@ class KokoroTtsService(
                 }
 
                 val genConfig = GenerationConfig(
-                    silenceScale = 0.2f,
+                    silenceScale = 0.16f,
                     speed = safeSpeed,
                     sid = voice.sid,
                 )
@@ -294,6 +340,9 @@ class KokoroTtsService(
                         lastAudioSec = durationSec,
                         lastRtf = rtf,
                         activeThreads = loadedThreads,
+                        onnxProvider = loadedProvider,
+                        activeSpeakerSid = voice.sid,
+                        appliedSpeed = safeSpeed,
                         lastError = null,
                     )
                 }
@@ -302,14 +351,17 @@ class KokoroTtsService(
                     "KOKORO",
                     String.format(
                         Locale.US,
-                        "voice=%s speed=%.2f dur=%.2fs synth=%dms RTF=%.2f threads=%d llmBusy=%s",
+                        "pack=%s voice=%s(sid=%d) speed=%.2f prov=%s dur=%.2fs synth=%dms RTF=%.2f threads=%d llmGpu=%s",
+                        spec.id,
                         voice.id,
+                        voice.sid,
                         safeSpeed,
+                        loadedProvider,
                         durationSec,
                         synthMs,
                         rtf,
                         loadedThreads,
-                        coordinator.isLlmGenerating(),
+                        coordinator.isLlmUsingGpu(),
                     )
                 )
 
@@ -322,6 +374,10 @@ class KokoroTtsService(
                     durationSec = durationSec,
                     synthMs = synthMs,
                     rtf = rtf,
+                    packId = spec.id,
+                    voiceId = voice.id,
+                    speakerSid = voice.sid,
+                    appliedSpeed = safeSpeed,
                 )
             } catch (ce: CancellationException) {
                 _stats.update { prev ->
@@ -339,43 +395,20 @@ class KokoroTtsService(
         }
     }
 
-    private fun ensureLoadedOnWorker(
+    private fun buildOfflineTts(
         spec: KokoroModelPackSpec,
         packDir: File,
         voice: KokoroVoicePreset,
         tnPath: String,
         targetThreads: Int,
+        provider: String,
     ): OfflineTts {
-        val current = offlineTts
-        if (current != null &&
-            loadedPackId == spec.id &&
-            loadedAccent == voice.accent &&
-            loadedTnPath == tnPath
-        ) {
-            return current
-        }
-
-        unloadOnWorker()
-
         val lexFile = File(packDir, voice.accent.lexiconFile).let { f ->
             if (f.isFile) f else File(packDir, "lexicon-us-en.txt")
         }
         val modelFile = File(packDir, spec.modelFileName)
         val voicesFile = File(packDir, "voices.bin")
         val tokensFile = File(packDir, "tokens.txt")
-
-        _stats.update {
-            it.copy(
-                activePackId = spec.id,
-                activePackName = spec.displayName,
-                activeVoiceId = voice.id,
-                activeVoiceName = "${voice.displayName} (${voice.accent.label})",
-                status = NeuralTtsStatus.LOADING,
-                activeThreads = targetThreads,
-                hasEnglishTn = tnPath.isNotEmpty(),
-                lastError = null,
-            )
-        }
 
         val config = OfflineTtsConfig(
             model = OfflineTtsModelConfig(
@@ -388,19 +421,69 @@ class KokoroTtsService(
                 ),
                 numThreads = targetThreads,
                 debug = false,
-                provider = "cpu",
+                provider = provider,
             ),
             ruleFsts = tnPath,
             maxNumSentences = 1,
-            silenceScale = 0.2f,
+            silenceScale = 0.16f,
         )
+        return OfflineTts(assetManager = null, config = config)
+    }
+
+    private fun ensureLoadedOnWorker(
+        spec: KokoroModelPackSpec,
+        packDir: File,
+        voice: KokoroVoicePreset,
+        tnPath: String,
+        targetThreads: Int,
+        requestedProvider: String,
+    ): OfflineTts {
+        val current = offlineTts
+        val threadBudgetExpanded = targetThreads >= loadedThreads + 2
+        if (current != null &&
+            loadedPackId == spec.id &&
+            loadedAccent == voice.accent &&
+            loadedTnPath == tnPath &&
+            loadedProvider == requestedProvider &&
+            !threadBudgetExpanded
+        ) {
+            return current
+        }
+
+        unloadOnWorker()
+
+        _stats.update {
+            it.copy(
+                activePackId = spec.id,
+                activePackName = spec.displayName,
+                activeVoiceId = voice.id,
+                activeVoiceName = "${voice.displayName} (${voice.accent.label})",
+                activeSpeakerSid = voice.sid,
+                status = NeuralTtsStatus.LOADING,
+                activeThreads = targetThreads,
+                onnxProvider = requestedProvider,
+                hasEnglishTn = tnPath.isNotEmpty(),
+                lastError = null,
+            )
+        }
 
         val startMs = System.currentTimeMillis()
+        var actualProvider = requestedProvider
         TessDiagnostics.record(
             "KOKORO",
-            "Loading ${spec.displayName} accent=${voice.accent.name} threads=$targetThreads tn=${tnPath.isNotEmpty()}"
+            "Loading ${spec.displayName} accent=${voice.accent.name} threads=$targetThreads provider=$requestedProvider tn=${tnPath.isNotEmpty()}"
         )
-        val created = OfflineTts(assetManager = null, config = config)
+        val created = try {
+            buildOfflineTts(spec, packDir, voice, tnPath, targetThreads, requestedProvider)
+        } catch (t: Throwable) {
+            if (requestedProvider != KokoroOnnxProvider.CPU.onnxName) {
+                TessDiagnostics.record("KOKORO-WARN", "Provider '$requestedProvider' failed (${t.message}); falling back to cpu")
+                actualProvider = KokoroOnnxProvider.CPU.onnxName
+                buildOfflineTts(spec, packDir, voice, tnPath, targetThreads, actualProvider)
+            } else {
+                throw t
+            }
+        }
         val loadMs = System.currentTimeMillis() - startMs
 
         offlineTts = created
@@ -408,6 +491,7 @@ class KokoroTtsService(
         loadedAccent = voice.accent
         loadedTnPath = tnPath
         loadedThreads = targetThreads
+        loadedProvider = actualProvider
 
         _stats.update {
             it.copy(
@@ -415,10 +499,11 @@ class KokoroTtsService(
                 sampleRate = runCatching { created.sampleRate() }.getOrDefault(24_000),
                 loadTimeMs = loadMs,
                 activeThreads = targetThreads,
+                onnxProvider = actualProvider,
                 lastError = null,
             )
         }
-        TessDiagnostics.record("KOKORO", "Loaded ${spec.displayName} in ${loadMs}ms (sr=${created.sampleRate()})")
+        TessDiagnostics.record("KOKORO", "Loaded ${spec.displayName} in ${loadMs}ms (sr=${created.sampleRate()}, prov=$actualProvider, threads=$targetThreads)")
         return created
     }
 

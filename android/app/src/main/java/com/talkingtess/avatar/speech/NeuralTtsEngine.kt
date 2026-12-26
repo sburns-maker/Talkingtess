@@ -18,6 +18,9 @@ data class NeuralTtsStats(
     val activePackName: String = "None",
     val activeVoiceId: String = KokoroVoiceCatalog.DEFAULT_VOICE.id,
     val activeVoiceName: String = KokoroVoiceCatalog.DEFAULT_VOICE.displayName,
+    val activeSpeakerSid: Int = KokoroVoiceCatalog.DEFAULT_VOICE.sid,
+    val appliedSpeed: Float = KokoroVoiceCatalog.DEFAULT_SPEED,
+    val onnxProvider: String = "cpu",
     val status: NeuralTtsStatus = NeuralTtsStatus.NO_MODEL,
     val sampleRate: Int = 24_000,
     val loadTimeMs: Long = 0L,
@@ -38,6 +41,10 @@ data class SynthesizedSpeech(
     val durationSec: Float,
     val synthMs: Long,
     val rtf: Float,
+    val packId: String? = null,
+    val voiceId: String? = null,
+    val speakerSid: Int = -1,
+    val appliedSpeed: Float = 1.0f,
 )
 
 /**
@@ -47,6 +54,7 @@ interface NeuralTtsEngine {
     val stats: StateFlow<NeuralTtsStats>
 
     fun isPackReady(packId: String): Boolean
+    fun findBestReadyPackId(preferredPackId: String): String? = if (isPackReady(preferredPackId)) preferredPackId else null
     fun cancelSynthesis()
     fun unloadModel()
     fun onAppForegrounded()

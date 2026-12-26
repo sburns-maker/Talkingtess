@@ -47,7 +47,21 @@ class ReflexAudioCache(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var warmupJob: Job? = null
 
-    private val allEntries: List<ReflexEntry> = ReflexCatalog.ALL + ReflexCatalog.RIVAL_QUIPS
+    // Prioritize high-frequency conversational reactions first so instant replies work early.
+    private val allEntries: List<ReflexEntry> = (ReflexCatalog.ALL + ReflexCatalog.RIVAL_QUIPS)
+        .sortedBy { entry ->
+            when (entry.category) {
+                com.talkingtess.avatar.robot.ReflexCategory.WAKE_ACK -> 0
+                com.talkingtess.avatar.robot.ReflexCategory.GREETING -> 1
+                com.talkingtess.avatar.robot.ReflexCategory.ACKNOWLEDGMENT -> 2
+                com.talkingtess.avatar.robot.ReflexCategory.THINKING_FILLER -> 3
+                com.talkingtess.avatar.robot.ReflexCategory.LAUGHTER -> 4
+                com.talkingtess.avatar.robot.ReflexCategory.SURPRISE -> 5
+                com.talkingtess.avatar.robot.ReflexCategory.SARCASM -> 6
+                com.talkingtess.avatar.robot.ReflexCategory.PLAYFUL_INSULT -> 7
+                com.talkingtess.avatar.robot.ReflexCategory.BOREDOM -> 8
+            }
+        }
 
     private val _progress = MutableStateFlow(ReflexCacheProgress(totalCount = allEntries.size))
     val progress: StateFlow<ReflexCacheProgress> = _progress.asStateFlow()
@@ -98,33 +112,33 @@ class ReflexAudioCache(
 
     fun startBackgroundWarmup(packId: String, voiceId: String, speed: Float) {
         val engine = neuralTts ?: return
-        if (!engine.isPackReady(packId)) return
-        val key = voiceKey(packId, voiceId, speed)
+        val resolvedPackId = engine.findBestReadyPackId(packId) ?: return
+        val key = voiceKey(resolvedPackId, voiceId, speed)
         if (warmupJob?.isActive == true && _progress.value.activeVoiceKey == key) return
         pauseWarmup()
 
         warmupJob = scope.launch {
-            var count = countCached(packId, voiceId, speed)
+            var count = countCached(resolvedPackId, voiceId, speed)
             _progress.value = ReflexCacheProgress(count, allEntries.size, isGenerating = true, activeVoiceKey = key)
             try {
                 for (entry in allEntries) {
                     if (!isActive) break
-                    if (entryFile(packId, voiceId, speed, entry.id).isFile) continue
+                    if (entryFile(resolvedPackId, voiceId, speed, entry.id).isFile) continue
 
-                    // Wait politely whenever live conversation, TTS, or thermal pressure is active.
+                    // Yield immediately whenever live conversation, TTS, or thermal pressure is active.
                     while (isActive && shouldYieldForLiveWork()) {
                         delay(750L)
                     }
-                    if (!isActive || !engine.isPackReady(packId)) break
+                    if (!isActive || !engine.isPackReady(resolvedPackId)) break
 
                     val synth = try {
-                        engine.synthesizeSentence(packId, voiceId, speed, entry.text)
+                        engine.synthesizeSentence(resolvedPackId, voiceId, speed, entry.text)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
                         null
                     }
-                    if (synth != null && save(packId, voiceId, speed, entry, synth)) {
+                    if (synth != null && save(resolvedPackId, voiceId, speed, entry, synth)) {
                         count++
                         _progress.value = ReflexCacheProgress(count, allEntries.size, isGenerating = true, activeVoiceKey = key)
                     }

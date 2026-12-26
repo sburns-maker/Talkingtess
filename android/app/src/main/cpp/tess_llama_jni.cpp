@@ -86,11 +86,28 @@ Java_com_talkingtess_avatar_llm_LlamaNativeBridge_nativeInit(
     __android_log_print(
         ANDROID_LOG_INFO,
         LOG_TAG,
-        "nativeInit ok=%d backends=%s",
+        "nativeInit ok=%d backends=%s gpu=%s",
         ok ? 1 : 0,
-        g_engine.loadedBackends().c_str()
+        g_engine.loadedBackends().c_str(),
+        g_engine.probeGpuJson().c_str()
     );
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_talkingtess_avatar_llm_LlamaNativeBridge_nativeProbeGpuDevices(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    return toSafeJString(env, g_engine.probeGpuJson());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_talkingtess_avatar_llm_LlamaNativeBridge_nativeGetBackendStatus(
+    JNIEnv* env,
+    jobject /*thiz*/
+) {
+    return toSafeJString(env, g_engine.backendStatusJson());
 }
 
 JNIEXPORT jboolean JNICALL
@@ -100,14 +117,18 @@ Java_com_talkingtess_avatar_llm_LlamaNativeBridge_nativeLoadModel(
     jstring modelPath,
     jint nCtx,
     jint nThreads,
-    jint nBatch
+    jint nBatch,
+    jint backendMode,
+    jint nGpuLayers
 ) {
     const std::string path = fromJString(env, modelPath);
     const bool ok = g_engine.loadModel(
         path,
         static_cast<int>(nCtx),
         static_cast<int>(nThreads),
-        static_cast<int>(nBatch)
+        static_cast<int>(nBatch),
+        static_cast<int>(backendMode),
+        static_cast<int>(nGpuLayers)
     );
     if (!ok) {
         __android_log_print(
@@ -117,12 +138,17 @@ Java_com_talkingtess_avatar_llm_LlamaNativeBridge_nativeLoadModel(
             g_engine.lastError().c_str()
         );
     } else {
+        const auto st = g_engine.backendStatus();
         __android_log_print(
             ANDROID_LOG_INFO,
             LOG_TAG,
-            "nativeLoadModel loaded nCtx=%d nThreads=%d path=%s",
+            "nativeLoadModel loaded nCtx=%d nThreads=%d backend=%s offloaded=%d/%d fallback=%s path=%s",
             g_engine.contextLimit(),
             static_cast<int>(nThreads),
+            st.active_backend.c_str(),
+            st.offloaded_layers,
+            st.total_layers,
+            st.fallback_reason.c_str(),
             path.c_str()
         );
     }
