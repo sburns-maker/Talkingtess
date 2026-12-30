@@ -60,7 +60,7 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 val prefs = remember { getSharedPreferences("tess_display", MODE_PRIVATE) }
-                var robotMode by remember { mutableStateOf(prefs.getBoolean("robot_mode", false)) }
+                var robotMode by remember { mutableStateOf(true) }
                 val switchMode: (Boolean) -> Unit = { enabled ->
                     viewModel.stopAllAudio()
                     prefs.edit().putBoolean("robot_mode", enabled).apply()
@@ -123,6 +123,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
+    }
+
     override fun onStart() {
         super.onStart()
         viewModel.onAppForegrounded()
@@ -130,7 +135,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        viewModel.stopAllAudio()
+        viewModel.onAppPaused()
     }
 
     override fun onStop() {
