@@ -117,8 +117,6 @@ import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.GraphicsQuality
 import com.talkingtess.avatar.memory.PersonalityPreset
-import com.talkingtess.avatar.renderer.AvatarSessionGuard
-import com.talkingtess.avatar.renderer.TessFilamentRenderer
 import com.talkingtess.avatar.speech.KokoroVoiceCatalog
 import com.talkingtess.avatar.speech.NeuralTtsStats
 import com.talkingtess.avatar.speech.ReflexCacheProgress
@@ -155,154 +153,17 @@ fun VideoCallScreen(
     var showTextComposer by remember { mutableStateOf(false) }
     var showExpressionTray by remember { mutableStateOf(false) }
     var showMemorySheet by remember { mutableStateOf(false) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(true) }
     var showModelManagerSheet by remember { mutableStateOf(false) }
     var showVoiceManagerSheet by remember { mutableStateOf(false) }
     var draftMessage by remember { mutableStateOf("") }
 
-    // Always open in the safe portrait mode. A native GPU abort cannot be handled
-    // by Kotlin, so never create a renderer or retry one automatically on launch.
-    val avatarGuard = remember(context) {
-        val prefs = context.getSharedPreferences("tess_avatar_session", Context.MODE_PRIVATE)
-        AvatarSessionGuard(
-            readPending = { prefs.getBoolean("pending", false) },
-            writePending = { pending ->
-                runCatching { prefs.edit().putBoolean("pending", pending).commit() }.getOrDefault(false)
-            },
-        )
-    }
-    var diagnosticMode by remember { mutableStateOf("OpenGL model") }
-    var avatarEnabled by remember { mutableStateOf(false) }
-    var avatarReady by remember { mutableStateOf(false) }
-    var avatarMessage by remember {
-        mutableStateOf(
-            if (avatarGuard.wasInterrupted) {
-                "Previous 3D session interrupted. Last checkpoint: ${TessDiagnostics.lastStage()}"
-            } else {
-                null
-            }
-        )
-    }
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    // Gentle alive breathing/speaking motion for Portrait fallback mode
-    val portraitTransition = rememberInfiniteTransition(label = "portraitLife")
-    val portraitBreath by portraitTransition.animateFloat(
-        initialValue = 1.000f,
-        targetValue = 1.012f,
-        animationSpec = infiniteRepeatable(tween(3800, easing = LinearEasing), RepeatMode.Reverse),
-        label = "portraitBreath",
-    )
-    val portraitTalk by portraitTransition.animateFloat(
-        initialValue = 1.000f,
-        targetValue = if (uiState.phase == ConversationPhase.SPEAKING) 1.010f else 1.000f,
-        animationSpec = infiniteRepeatable(tween(240, easing = LinearEasing), RepeatMode.Reverse),
-        label = "portraitTalk",
-    )
-    val portraitSway by portraitTransition.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(tween(6400, easing = LinearEasing), RepeatMode.Reverse),
-        label = "portraitSway",
-    )
-
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF10151C))) {
-        // 1. Realistic Sunlit Home-Study Bokeh Video-Call Backdrop
-        Image(
-            painter = painterResource(id = R.drawable.studio_backdrop),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-        )
-
-        // Subtle warm studio depth gradient behind Tess
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color(0x450B1016),
-                        0.30f to Color(0x0A0B1016),
-                        0.68f to Color(0x180B1016),
-                        1.0f to Color(0xC20A0F15),
-                    )
-                )
-        )
-
-        // Canonical Google-Flow-quality fallback portrait, kept visible until the 3D surface renders its first frame.
-        if (!avatarReady) {
-            val motionFactor = if (uiState.settings.reducedMotion) 0f else 1f
-            Image(
-                painter = painterResource(R.drawable.tess_safe_portrait),
-                contentDescription = "Tess portrait",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val s = 1f + ((portraitBreath * portraitTalk) - 1f) * motionFactor
-                        scaleX = s
-                        scaleY = s
-                        rotationZ = portraitSway * motionFactor
-                    },
-            )
-        }
-        if (avatarEnabled) {
-            val filamentRenderer = remember(context, diagnosticMode) {
-                TessFilamentRenderer(
-                    context = context,
-                    diagnosticMode = diagnosticMode,
-                    initialGraphicsQuality = uiState.settings.graphicsQuality,
-                    onPoseProvider = { dt -> viewModel.stepAnimationFrame(dt) },
-                    onFpsSample = { fps -> viewModel.updateFps(fps) },
-                    onFirstFrame = { avatarReady = true },
-                    onSurfaceLost = { avatarReady = false },
-                    onFailure = { message ->
-                        avatarMessage = message
-                        avatarReady = false
-                        avatarEnabled = false
-                    },
-                )
-            }
-            LaunchedEffect(filamentRenderer, uiState.settings.graphicsQuality) {
-                filamentRenderer.setGraphicsQuality(uiState.settings.graphicsQuality)
-            }
-            DisposableEffect(filamentRenderer, lifecycleOwner) {
-                val observer = LifecycleEventObserver { _, event ->
-                    when (event) {
-                        Lifecycle.Event.ON_STOP -> {
-                            filamentRenderer.onAppBackgrounded()
-                            avatarGuard.suspendForBackground()
-                        }
-                        Lifecycle.Event.ON_START -> {
-                            if (avatarGuard.resumeFromBackground()) {
-                                filamentRenderer.onAppForegrounded()
-                            } else {
-                                avatarMessage = "Portrait recovery active — tap Enable 3D avatar to resume."
-                                avatarReady = false
-                                avatarEnabled = false
-                            }
-                        }
-                        else -> Unit
-                    }
-                }
-                lifecycleOwner.lifecycle.addObserver(observer)
-                onDispose {
-                    lifecycleOwner.lifecycle.removeObserver(observer)
-                    avatarGuard.finish(filamentRenderer.detach())
-                }
-            }
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).also { filamentRenderer.attachTo(it) }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
+    // Face-only edition: this route is a control panel, not an avatar renderer.
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF071019))) {
         // 3. Minimalist Translucent Top Video-Call HUD Bar
         TopCallBar(
             state = uiState,
-            avatarReady = avatarReady,
+            avatarReady = false,
             showExpressions = showExpressionTray,
             onToggleExpressions = { showExpressionTray = !showExpressionTray },
             onOpenMemory = { showMemorySheet = true },
@@ -324,47 +185,8 @@ fun VideoCallScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // A GPU failure must never take away the chat/voice controls.
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(GlassDark)
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (avatarEnabled && !avatarReady) "Starting 3D…" else if (avatarReady) "3D avatar" else "Portrait mode",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(end = 8.dp),
-                )
-                OutlinedButton(onClick = {
-                    if (avatarEnabled) {
-                        avatarReady = false
-                        avatarEnabled = false
-                    } else if (avatarGuard.begin()) {
-                        TessDiagnostics.checkpoint("Requested $diagnosticMode")
-                        avatarMessage = null
-                        avatarReady = false
-                        avatarEnabled = true
-                    } else {
-                        avatarMessage = "Could not start a protected 3D session. Portrait mode remains available."
-                    }
-                }) {
-                    Text(if (avatarEnabled) "Use portrait" else "Enable 3D avatar", color = TextPrimary)
-                }
-            }
-            avatarMessage?.let { message ->
-                Text(
-                    text = message,
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(GlassDark)
-                        .padding(10.dp),
-                )
+            Button(onClick = onOpenRobotMode, modifier = Modifier.fillMaxWidth()) {
+                Text("Return to Mini Tess")
             }
 
             // Optional dismissible error pill
@@ -544,8 +366,6 @@ fun VideoCallScreen(
                 deviceModelHint = viewModel.deviceProfile.recommendedModelHint,
                 actuatorStatus = viewModel.headActuator.statusText,
                 deviceSnapshot = viewModel.deviceSnapshot(),
-                diagnosticMode = diagnosticMode,
-                avatarEnabled = avatarEnabled,
                 ttsStatus = viewModel.ttsStatusSummary(),
                 onOpenRobotMode = onOpenRobotMode,
                 onOpenModelManager = { showModelManagerSheet = true },
@@ -557,7 +377,6 @@ fun VideoCallScreen(
                 onClearCloudApiKey = { viewModel.clearCloudApiKey() },
                 onResetCloudUsage = { viewModel.resetCloudUsage() },
                 onTestActuatorCenter = { viewModel.testActuatorCenter() },
-                onSelectDiagnosticMode = { diagnosticMode = it },
                 onSaveSettings = { viewModel.updateSettings(it) },
                 onTestConnection = { viewModel.testBackendConnection() },
                 onTestVoice = { viewModel.testVoice() },
@@ -964,8 +783,6 @@ private fun SettingsSheet(
     deviceModelHint: String,
     actuatorStatus: String,
     deviceSnapshot: com.talkingtess.avatar.llm.DeviceResourceSnapshot,
-    diagnosticMode: String,
-    avatarEnabled: Boolean,
     ttsStatus: String,
     onOpenRobotMode: () -> Unit,
     onOpenModelManager: () -> Unit,
@@ -977,7 +794,6 @@ private fun SettingsSheet(
     onClearCloudApiKey: () -> Unit,
     onResetCloudUsage: () -> Unit,
     onTestActuatorCenter: () -> Unit,
-    onSelectDiagnosticMode: (String) -> Unit,
     onSaveSettings: (CompanionSettings) -> Unit,
     onTestConnection: () -> Unit,
     onTestVoice: () -> Unit,
@@ -1372,55 +1188,7 @@ private fun SettingsSheet(
         }
 
         HorizontalDivider(color = GlassBorder)
-        Text("3D Renderer & Diagnostics", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-        Text("Graphics quality", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            GraphicsQuality.entries.forEach { preset ->
-                FilterChip(
-                    selected = draft.graphicsQuality == preset,
-                    onClick = {
-                        draft = draft.copy(graphicsQuality = preset)
-                        onSaveSettings(draft)
-                    },
-                    label = { Text(preset.label, fontSize = 12.sp) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = AccentTeal.copy(alpha = 0.25f),
-                        selectedLabelColor = AccentTeal,
-                        labelColor = TextPrimary,
-                    ),
-                )
-            }
-        }
-        Text(
-            text = "${draft.graphicsQuality.detail}${if (state.fps > 0) " · Live: ${state.fps} FPS" else ""}",
-            fontSize = 11.sp,
-            color = AccentTeal,
-        )
-        Text("Last 3D checkpoint: ${TessDiagnostics.lastStage()}", fontSize = 12.sp, color = TextSecondary)
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            listOf("OpenGL model", "Vulkan model", "OpenGL empty", "Vulkan empty").forEach { mode ->
-                FilterChip(
-                    selected = diagnosticMode == mode,
-                    enabled = !avatarEnabled,
-                    onClick = { onSelectDiagnosticMode(mode) },
-                    label = { Text(mode, fontSize = 12.sp) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = AccentTeal.copy(alpha = 0.25f),
-                        selectedLabelColor = AccentTeal,
-                        labelColor = TextPrimary,
-                    ),
-                )
-            }
-        }
-        if (avatarEnabled) {
-            Text("Switch to Portrait mode to change renderer backend.", fontSize = 11.sp, color = TextSecondary)
-        }
+        Text("Device diagnostics · Face-only edition", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
