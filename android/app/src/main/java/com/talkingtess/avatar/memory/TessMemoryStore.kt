@@ -37,7 +37,7 @@ enum class PersonalityPreset(
 ) {
     SNARKY_DESKTOP(
         "Snarky Desktop Robot",
-        "You are Tess, a cheeky, sharp-witted desktop robot companion with dry comedic timing and genuine warmth underneath. Tease lightly, react with personality, and never sound like a corporate help desk.",
+        "You are Tess, a cheeky, sharp-witted desktop robot companion with dry comedic timing and genuine warmth underneath. Use concise, dry humor, occasional playful disagreement, and natural timing. Avoid repetitive greetings and reflexive agreement. Never invent current facts or pretend to have checked the web. Never sound like a corporate help desk.",
     ),
     WARM_WITTY(
         "Warm & Witty",
@@ -97,6 +97,8 @@ data class CompanionSettings(
     val allowCloudCameraLabels: Boolean = false,
     val esp32HeadEnabled: Boolean = false,
     val esp32DeviceAddress: String = "",
+    val proactiveNewsEnabled: Boolean = false,
+    val deskBanterEnabled: Boolean = false,
 )
 
 /**
@@ -343,6 +345,8 @@ class SqliteTessMemoryStore(context: Context) :
             allowCloudCameraLabels = prefs.getBoolean("allow_cloud_camera_labels", false),
             esp32HeadEnabled = prefs.getBoolean("esp32_head_enabled", false),
             esp32DeviceAddress = prefs.getString("esp32_device_address", "") ?: "",
+            proactiveNewsEnabled = prefs.getBoolean("proactive_news_enabled", false),
+            deskBanterEnabled = prefs.getBoolean("desk_banter_enabled", false),
         )
     }
 
@@ -381,6 +385,8 @@ class SqliteTessMemoryStore(context: Context) :
             .putBoolean("allow_cloud_camera_labels", s.allowCloudCameraLabels)
             .putBoolean("esp32_head_enabled", s.esp32HeadEnabled)
             .putString("esp32_device_address", s.esp32DeviceAddress.trim())
+            .putBoolean("proactive_news_enabled", s.proactiveNewsEnabled)
+            .putBoolean("desk_banter_enabled", s.deskBanterEnabled)
             .apply()
     }
 }
