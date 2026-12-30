@@ -13,6 +13,7 @@ import com.talkingtess.avatar.ai.SharedPrefsUsageStore
 import com.talkingtess.avatar.ai.TessBrain
 import com.talkingtess.avatar.animation.AvatarPose
 import com.talkingtess.avatar.animation.ConversationPhase
+import com.talkingtess.avatar.animation.DeskDisplayPolicy
 import com.talkingtess.avatar.animation.Emotion
 import com.talkingtess.avatar.animation.FacialAnimationController
 import com.talkingtess.avatar.diagnostics.LatencySummary
@@ -35,7 +36,12 @@ import com.talkingtess.avatar.memory.BackendMode
 import com.talkingtess.avatar.memory.ChatMessage
 import com.talkingtess.avatar.memory.CompanionSettings
 import com.talkingtess.avatar.memory.MemoryNote
+import com.talkingtess.avatar.memory.MemoryRecall
 import com.talkingtess.avatar.memory.SqliteTessMemoryStore
+import com.talkingtess.avatar.news.InternetLookupService
+import com.talkingtess.avatar.news.NewsMatch
+import com.talkingtess.avatar.news.NewsMatchRules
+import com.talkingtess.avatar.news.NewsRadar
 import com.talkingtess.avatar.robot.ReflexEntry
 import com.talkingtess.avatar.robot.ReflexSelector
 import com.talkingtess.avatar.robot.RobotCommands
@@ -55,14 +61,13 @@ import com.talkingtess.avatar.speech.VoiceModelDownloadManager
 import com.talkingtess.avatar.speech.VoicePlaybackConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import com.talkingtess.avatar.news.NewsRadar
-import com.talkingtess.avatar.news.NewsMatch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import java.io.File
 import java.util.Calendar
 
@@ -93,6 +98,7 @@ data class CallUiState(
     val newsStatus: String = "News radar off",
     val newsFirstLink: String = "",
     val newsSecondLink: String = "",
+    val newsLinks: List<Pair<String, String>> = emptyList(),
 )
 
 class TessViewModel(application: Application) : AndroidViewModel(application) {
@@ -159,10 +165,13 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private var newsPaused = false
     private var newsJob: Job? = null
     private val newsRadar = NewsRadar()
+    private val lookupService = InternetLookupService()
     private val newsPrefs = application.getSharedPreferences("mini_tess_news", android.content.Context.MODE_PRIVATE)
     private var nextNewsCheck = 0L
     private var pendingNews: NewsMatch? = null
     private var pendingNewsAt = 0L
+    private var lastAnnouncedHeadline: String? = null
+    private var newsOpenerCounter = 0
 
     fun onAppResumed() {
         appResumed = true
@@ -178,22 +187,47 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private fun canAnnounceNews(): Boolean {
         val state = _uiState.value
         val s = state.settings
+        val snap = resourceMonitor.snapshot()
         return appResumed && robotMode && !newsPaused && s.proactiveNewsEnabled &&
             s.speakReplies && s.spontaneityLevel > 0f &&
+            !DeskDisplayPolicy.shouldDeferBackgroundWork(snap.thermalLevel, snap.lowMemory) &&
             !initiative.quiet(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
             state.phase == ConversationPhase.IDLE && state.robotLookRequest == 0L &&
             !speechController.isSpeakingNow() && (activeReplyJob?.isActive != true) &&
             initiative.idleDurationMs(SystemClock.elapsedRealtime()) >= 60_000L
     }
 
+    private fun loadSeenNewsQueue(): MutableList<String> {
+        val raw = newsPrefs.getString("seen_ordered", null)
+        if (!raw.isNullOrBlank()) {
+            val out = mutableListOf<String>()
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty()) out.add(v)
+                }
+            }
+            return out
+        }
+        // Migrate legacy StringSet from earlier v2.9 builds without dropping seen keys.
+        return newsPrefs.getStringSet("seen", emptySet()).orEmpty().toMutableList()
+    }
+
     private fun seenNews(match: NewsMatch): Boolean =
-        newsPrefs.getStringSet("seen", emptySet()).orEmpty().contains(match.key)
+        loadSeenNewsQueue().contains(match.key)
 
     private fun recordNews(match: NewsMatch) {
-        val keys = newsPrefs.getStringSet("seen", emptySet()).orEmpty().toMutableSet()
-        if (keys.size >= 200) keys.clear()
-        keys.add(match.key)
-        newsPrefs.edit().putStringSet("seen", keys).apply()
+        val queue = loadSeenNewsQueue()
+        queue.remove(match.key)
+        queue.add(match.key)
+        while (queue.size > 200) queue.removeAt(0)
+        val arr = JSONArray()
+        queue.forEach { arr.put(it) }
+        newsPrefs.edit()
+            .putString("seen_ordered", arr.toString())
+            .remove("seen")
+            .apply()
     }
 
     private fun announcePendingNews(): Boolean {
@@ -205,9 +239,19 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         if (!canAnnounceNews()) return false
         pendingNews = null
         recordNews(match)
+        lastAnnouncedHeadline = match.first.title
         initiative.activity(SystemClock.elapsedRealtime())
-        _uiState.update { it.copy(newsStatus = match.attribution, newsFirstLink = match.first.link, newsSecondLink = match.second.link) }
-        speakRobotLine(match.spokenLine(_uiState.value.settings.familyFriendly), Emotion.CURIOUS, unsolicited = true)
+        _uiState.update {
+            it.copy(
+                newsStatus = match.attribution,
+                newsFirstLink = match.first.link,
+                newsSecondLink = match.second.link,
+                newsLinks = match.links,
+            )
+        }
+        val line = match.spokenLine(_uiState.value.settings.familyFriendly, openerVariant = newsOpenerCounter++)
+        echoGuard.recordTessSpeech(line, SystemClock.elapsedRealtime())
+        speakRobotLine(line, Emotion.SURPRISED, unsolicited = true, expression = RobotExpression.SURPRISE)
         return true
     }
 
@@ -217,24 +261,50 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             while (appResumed && robotMode && !newsPaused && (_uiState.value.settings.proactiveNewsEnabled || _uiState.value.settings.deskBanterEnabled)) {
                 val s = _uiState.value.settings
                 val now = SystemClock.elapsedRealtime()
-                if (s.proactiveNewsEnabled && !initiative.quiet(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
+                val snap = resourceMonitor.snapshot()
+                val deferBg = DeskDisplayPolicy.shouldDeferBackgroundWork(snap.thermalLevel, snap.lowMemory)
+                if (!deferBg && s.proactiveNewsEnabled &&
+                    !initiative.quiet(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
                     now >= nextNewsCheck && (_uiState.value.phase == ConversationPhase.IDLE ||
-                    _uiState.value.robotWaitingForWake)) {
+                        _uiState.value.robotWaitingForWake)
+                ) {
                     nextNewsCheck = now + 20 * 60_000L
-                    val found = newsRadar.find().firstOrNull { !seenNews(it) }
+                    val matches = newsRadar.find()
+                    val found = matches.firstOrNull {
+                        !seenNews(it) && it.significanceScore >= NewsMatchRules.MIN_PROACTIVE_SIGNIFICANCE
+                    }
                     if (appResumed && robotMode && !newsPaused && _uiState.value.settings.proactiveNewsEnabled) {
                         pendingNews = found
                         pendingNewsAt = SystemClock.elapsedRealtime()
-                        _uiState.update { it.copy(newsStatus = if (found == null) "No new corroborated headline" else "New headline ready · two sources") }
+                        _uiState.update {
+                            it.copy(
+                                newsStatus = when {
+                                    found != null -> "Breaking alert ready · ${found.attribution}"
+                                    matches.isEmpty() -> "No new corroborated headline (CNN/BBC/Guardian)"
+                                    else -> "No major new breaking story (threshold met: 0)"
+                                },
+                            )
+                        }
                     }
                 }
                 val announced = announcePendingNews()
                 val state = _uiState.value
-                if (!announced && s.deskBanterEnabled && !state.robotArmed && s.speakReplies &&
+                if (!deferBg && !announced && s.deskBanterEnabled && !state.robotArmed && s.speakReplies &&
                     state.phase == ConversationPhase.IDLE && state.robotLookRequest == 0L &&
-                    !speechController.isSpeakingNow() && activeReplyJob?.isActive != true) {
-                    initiative.idle(SystemClock.elapsedRealtime(), localHour(), s.quietHoursEnabled,
-                        s.quietHoursStart, s.quietHoursEnd, s.spontaneityLevel)?.let {
+                    !speechController.isSpeakingNow() && activeReplyJob?.isActive != true
+                ) {
+                    initiative.idleWithContext(
+                        now = SystemClock.elapsedRealtime(),
+                        hour = localHour(),
+                        quietEnabled = s.quietHoursEnabled,
+                        quietStart = s.quietHoursStart,
+                        quietEnd = s.quietHoursEnd,
+                        spontaneityLevel = s.spontaneityLevel,
+                        familyFriendly = s.familyFriendly,
+                        notes = state.notes,
+                        recentHistory = state.history,
+                        lastNewsHeadline = lastAnnouncedHeadline,
+                    )?.let {
                         speakRobotLine(it, Emotion.PLAYFUL, unsolicited = true, expression = RobotExpression.AMUSEMENT)
                     }
                 }
@@ -255,16 +325,87 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         speechController.stopListening()
         speechController.stopSpeaking()
         animationController.phase = ConversationPhase.THINKING
-        _uiState.update { it.copy(phase = ConversationPhase.THINKING, robotWaitingForWake = false,
-            statusText = "Checking news…", newsStatus = "Checking two independent feeds") }
+        _uiState.update {
+            it.copy(
+                phase = ConversationPhase.THINKING,
+                robotWaitingForWake = false,
+                statusText = "Checking CNN, BBC & Guardian…",
+                newsStatus = "Checking CNN, BBC News & The Guardian…",
+            )
+        }
         activeReplyJob = viewModelScope.launch {
             val best = newsRadar.find().firstOrNull()
             if (!appResumed || !robotMode) return@launch
-            val line = best?.spokenLine(_uiState.value.settings.familyFriendly)
-                ?: "I couldn't confirm a fresh matching headline from both feeds. No guessing."
-            if (best != null) recordNews(best)
-            _uiState.update { it.copy(newsStatus = best?.attribution ?: "No corroborated headline available", newsFirstLink = best?.first?.link.orEmpty(), newsSecondLink = best?.second?.link.orEmpty()) }
+            val line = best?.spokenLine(_uiState.value.settings.familyFriendly, openerVariant = newsOpenerCounter++)
+                ?: "I couldn't confirm a fresh matching headline across at least two of CNN, BBC News, and The Guardian. Not going to make anything up."
+            if (best != null) {
+                recordNews(best)
+                lastAnnouncedHeadline = best.first.title
+            }
+            _uiState.update {
+                it.copy(
+                    newsStatus = best?.attribution ?: "No corroborated headline available",
+                    newsFirstLink = best?.first?.link.orEmpty(),
+                    newsSecondLink = best?.second?.link.orEmpty(),
+                    newsLinks = best?.links.orEmpty(),
+                )
+            }
             speakRobotLine(line, Emotion.THOUGHTFUL)
+        }
+    }
+
+    private fun handleInternetLookup(
+        userText: String,
+        lookupQuery: String,
+        weatherCity: String?,
+        isWeather: Boolean,
+    ) {
+        val currentSettings = _uiState.value.settings
+        animationController.phase = ConversationPhase.THINKING
+        _uiState.update {
+            it.copy(
+                phase = ConversationPhase.THINKING,
+                robotWaitingForWake = false,
+                robotExpression = RobotExpression.THINKING,
+                statusText = if (isWeather) "Checking weather…" else "Searching the web…",
+            )
+        }
+        activeReplyJob = viewModelScope.launch {
+            val result = if (isWeather) {
+                lookupService.lookupWeather(weatherCity, currentSettings.familyFriendly)
+            } else {
+                lookupService.searchWeb(lookupQuery, currentSettings.familyFriendly)
+            }
+            memoryStore.appendTurn(userText, result.spokenLine)
+            _uiState.update {
+                it.copy(
+                    history = memoryStore.recentHistory(30),
+                    sourceLabel = result.attribution,
+                    newsStatus = result.attribution,
+                    newsFirstLink = result.sourceUrl,
+                    newsSecondLink = "",
+                    newsLinks = if (result.sourceUrl.isNotBlank()) listOf(result.attribution to result.sourceUrl) else emptyList(),
+                )
+            }
+            if (robotMode) {
+                speakRobotLine(result.spokenLine, Emotion.CURIOUS, expression = RobotExpression.SPEAKING)
+            } else {
+                lastSpokenText = result.spokenLine
+                animationController.setEmotionState(Emotion.CURIOUS, 0.8f)
+                animationController.phase = if (currentSettings.speakReplies) ConversationPhase.SPEAKING else ConversationPhase.IDLE
+                _uiState.update {
+                    it.copy(
+                        captionSpeaker = "Tess",
+                        captionText = result.spokenLine,
+                        phase = animationController.phase,
+                        statusText = result.attribution,
+                    )
+                }
+                if (currentSettings.speakReplies) {
+                    echoGuard.recordTessSpeech(result.spokenLine, SystemClock.elapsedRealtime())
+                    speechController.speak(result.spokenLine)
+                }
+            }
         }
     }
 
@@ -733,7 +874,18 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                         requestRobotLook(ambient = true)
                         return@launch
                     }
-                    val remark = initiative.idle(tickNow, localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd, s.spontaneityLevel)
+                    val remark = initiative.idleWithContext(
+                        now = tickNow,
+                        hour = localHour(),
+                        quietEnabled = s.quietHoursEnabled,
+                        quietStart = s.quietHoursStart,
+                        quietEnd = s.quietHoursEnd,
+                        spontaneityLevel = s.spontaneityLevel,
+                        familyFriendly = s.familyFriendly,
+                        notes = state.notes,
+                        recentHistory = state.history,
+                        lastNewsHeadline = lastAnnouncedHeadline,
+                    )
                     if (remark != null) {
                         val boreExpr = RobotExpression.BOREDOM
                         speakRobotLine(remark, Emotion.PLAYFUL, unsolicited = true, expression = boreExpr)
@@ -799,10 +951,17 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         if (armed && _uiState.value.robotCompanion && RobotCommands.isRivalAddress(transcript)) {
             robotFollowUpUntil = 0L
             val canReact = echoGuard.allowRivalReaction(now)
-            val quipEntry = if (canReact) reflexSelector.pickRivalQuip() else null
+            val quipEntry = if (canReact) reflexSelector.pickRivalQuip(s.familyFriendly) else null
             val remark = if (canReact) {
-                initiative.rivalry(transcript, now, localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd)
-                    ?.let { quipEntry?.text ?: it }
+                initiative.rivalry(
+                    transcript,
+                    now,
+                    localHour(),
+                    s.quietHoursEnabled,
+                    s.quietHoursStart,
+                    s.quietHoursEnd,
+                    familyFriendly = s.familyFriendly,
+                )?.let { quipEntry?.text ?: it }
             } else {
                 null
             }
@@ -964,6 +1123,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (audible) {
+            echoGuard.recordTessSpeech(text, SystemClock.elapsedRealtime())
             speechController.speak(text)
         } else {
             robotFollowUpUntil = if (unsolicited) 0L else SystemClock.elapsedRealtime() + 45_000L
@@ -1048,6 +1208,22 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         speechController.stopSpeaking()
 
         val currentSettings = _uiState.value.settings
+        val weatherQuery = InternetLookupService.parseWeatherQuery(
+            text,
+            defaultCity = currentSettings.defaultWeatherCity.ifBlank {
+                MemoryRecall.extractSavedCity(memoryStore.listNotes()).orEmpty()
+            },
+        )
+        if (weatherQuery != null) {
+            handleInternetLookup(userText = text, lookupQuery = text, weatherCity = weatherQuery.city, isWeather = true)
+            return
+        }
+        val searchQuery = InternetLookupService.parseWebSearchQuery(text)
+        if (searchQuery != null) {
+            handleInternetLookup(userText = text, lookupQuery = searchQuery, weatherCity = null, isWeather = false)
+            return
+        }
+
         val decision = tierCoordinator.route(text, currentSettings)
         val turnId = latencyTracker.beginTurn(decision.tier)
 
@@ -1056,10 +1232,14 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         val initialEmotion = decision.reflexEntry?.emotion ?: when (decision.immediateExpression) {
             RobotExpression.AMUSEMENT -> Emotion.HAPPY
             RobotExpression.SURPRISE -> Emotion.SURPRISED
+            RobotExpression.CONFUSION -> Emotion.CURIOUS
             RobotExpression.SKEPTICISM, RobotExpression.EYE_ROLL, RobotExpression.BOREDOM -> Emotion.PLAYFUL
             else -> Emotion.THOUGHTFUL
         }
         animationController.setEmotionState(initialEmotion, 0.95f)
+        if (robotMode) {
+            _uiState.update { it.copy(robotExpression = decision.immediateExpression) }
+        }
         latencyTracker.markFacialReaction(turnId)
 
         // Tier 1: Reflex fast path (cached PCM -> 200-500 ms target E2E)

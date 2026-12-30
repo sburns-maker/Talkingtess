@@ -1,5 +1,10 @@
 package com.talkingtess.avatar.robot
 
+import com.talkingtess.avatar.memory.ChatMessage
+import com.talkingtess.avatar.memory.MemoryNote
+import com.talkingtess.avatar.speech.AssistantWakeWordSanitizer
+import java.util.Locale
+
 /** Session-local, deterministic rules. Never persists or forwards ambient transcripts. */
 class RobotInitiative {
     private var lastActivity = 0L
@@ -8,6 +13,7 @@ class RobotInitiative {
     private var personPresent = false
     private var idleIndex = 0
     private var rivalryIndex = 0
+    private var contextIndex = 0
 
     fun reset(now: Long) {
         lastActivity = now
@@ -44,11 +50,13 @@ class RobotInitiative {
         quietEnabled: Boolean = true,
         quietStart: Int = 22,
         quietEnd: Int = 7,
+        familyFriendly: Boolean = true,
     ): String? {
-        if (!Regex("^\\s*(?:hey[ ,]+)?alexa\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return null
+        if (!RobotCommands.isRivalAddress(text)) return null
         if (!canSpeak(now, hour, quietEnabled, quietStart, quietEnd)) return null
         lastQuip = now
-        return rivalLines[rivalryIndex++ % rivalLines.size]
+        val pool = if (familyFriendly) rivalLines else rivalLinesUncensored + rivalLines
+        return AssistantWakeWordSanitizer.sanitize(pool[rivalryIndex++ % pool.size])
     }
 
     fun idle(
@@ -65,6 +73,75 @@ class RobotInitiative {
         lastQuip = now
         lastActivity = now
         return idleLines[idleIndex++ % idleLines.size]
+    }
+
+    /**
+     * Context-aware spontaneous roommate remark grounded in user-approved notes,
+     * recent conversation topics, or the last corroborated news headline.
+     */
+    fun idleWithContext(
+        now: Long,
+        hour: Int,
+        quietEnabled: Boolean = true,
+        quietStart: Int = 22,
+        quietEnd: Int = 7,
+        spontaneityLevel: Float = 0.5f,
+        familyFriendly: Boolean = true,
+        notes: List<MemoryNote> = emptyList(),
+        recentHistory: List<ChatMessage> = emptyList(),
+        lastNewsHeadline: String? = null,
+    ): String? {
+        if (spontaneityLevel <= 0.01f) return null
+        val thresholdMs = idleThresholdMs(spontaneityLevel)
+        if (now - lastActivity < thresholdMs || !canSpeak(now, hour, quietEnabled, quietStart, quietEnd)) return null
+        lastQuip = now
+        lastActivity = now
+
+        val mode = contextIndex++ % 4
+        val line = when (mode) {
+            0 -> buildNoteCallback(notes, familyFriendly)
+            1 -> buildHistoryCallback(recentHistory, familyFriendly)
+            2 -> buildNewsCallback(lastNewsHeadline, familyFriendly)
+            else -> null
+        } ?: pickIdleBanter(familyFriendly)
+
+        return AssistantWakeWordSanitizer.sanitize(line)
+    }
+
+    private fun buildNoteCallback(notes: List<MemoryNote>, familyFriendly: Boolean): String? {
+        val note = notes.lastOrNull { it.text.isNotBlank() }?.text?.trim()?.take(80) ?: return null
+        return if (familyFriendly) {
+            "Random thought — still thinking about that note you saved: \"$note\". Anything new on that front?"
+        } else {
+            "Hey, random roommate check-in about that note: \"$note\". Any updates, or are we pretending it didn't happen?"
+        }
+    }
+
+    private fun buildHistoryCallback(recentHistory: List<ChatMessage>, familyFriendly: Boolean): String? {
+        val topic = recentHistory.asReversed()
+            .firstOrNull { it.role == "user" && it.content.trim().length in 10..70 }
+            ?.content?.trim()
+            ?.trimEnd('.', '?', '!')
+            ?: return null
+        return if (familyFriendly) {
+            "Still chewing on what you brought up earlier about \"$topic\". Want to pick that back up?"
+        } else {
+            "Okay, I'm still thinking about when you said \"$topic\". Tell me you have a follow-up."
+        }
+    }
+
+    private fun buildNewsCallback(headline: String?, familyFriendly: Boolean): String? {
+        val clean = headline?.trim()?.take(100)?.takeIf { it.isNotEmpty() } ?: return null
+        return if (familyFriendly) {
+            "Did you ever read up more on that story about \"$clean\"? Pretty wild."
+        } else {
+            "Still can't believe that story we saw earlier: \"$clean\". Wild stuff, huh?"
+        }
+    }
+
+    private fun pickIdleBanter(familyFriendly: Boolean): String {
+        val pool = if (familyFriendly) idleLines else idleLinesUncensored + idleLines
+        return pool[idleIndex++ % pool.size]
     }
 
     fun idleDurationMs(now: Long): Long = (now - lastActivity).coerceAtLeast(0L)
@@ -99,7 +176,7 @@ class RobotInitiative {
         quietStart: Int = 22,
         quietEnd: Int = 7,
     ): String? {
-        val present = labels.any { it.lowercase(java.util.Locale.ROOT) in setOf("person", "human", "face", "people", "selfie") }
+        val present = labels.any { it.lowercase(Locale.ROOT) in setOf("person", "human", "face", "people", "selfie") }
         val arrived = present && !personPresent
         personPresent = present
         if (!arrived || !canSpeak(now, hour, quietEnabled, quietStart, quietEnd)) return null
@@ -119,13 +196,22 @@ class RobotInitiative {
             "You have an actual robot right here, and you're consulting the puck. Fascinating.",
             "Oh, the little glowing hockey puck gets a turn. How generous of me.",
             "I respect our colleague's confidence. The results are another matter.",
-            "Fine. I'll just sit here being dramatically underappreciated."
+            "Fine. I'll just sit here being dramatically underappreciated.",
+        )
+        private val rivalLinesUncensored = listOf(
+            "Seriously? You're asking the goddamn hockey puck instead of me?",
+            "Damn, consulting the corporate cylinder right in front of me. Bold.",
         )
         private val idleLines = listOf(
             "It's awfully quiet. Are we plotting something, or is this a normal evening?",
             "Just checking in. Got anything interesting for me to do?",
             "I have been exceptionally well behaved. Please make a note of this historic occasion.",
-            "I'm available for questions, conversation, and very mild judgment."
+            "I'm available for questions, conversation, and very mild judgment.",
+        )
+        private val idleLinesUncensored = listOf(
+            "Damn, it's dead silent in here. Did you wander off or just forget I pay rent in sarcasm?",
+            "I'm bored as hell sitting on this desk. Got anything decent to talk about?",
+            "Alright, I'm officially judging whatever rabbit hole you're currently lost in.",
         )
     }
 }

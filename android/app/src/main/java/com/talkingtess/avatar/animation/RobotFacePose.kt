@@ -6,9 +6,79 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Lightweight display-only projection of the existing mouth and eye rig plus
- * Mini Tess v2.7.0 coordinated expression kinematics (skepticism, eye roll,
- * amusement, surprise, boredom, sleep).
+ * Display-only AMOLED burn-in and thermal pacing policy tuned for extended desk operation
+ * on Samsung Galaxy S20 FE (SM-G781) and other OLED devices.
+ */
+object DeskDisplayPolicy {
+    private const val DRIFT_PERIOD_X_SEC = 97f
+    private const val DRIFT_PERIOD_Y_SEC = 131f
+
+    /**
+     * Slow Lissajous pixel orbit to avoid static AMOLED subpixel burn-in.
+     * Returns (0, 0) when reducedMotion is enabled.
+     */
+    fun burnInOffsetPx(
+        elapsedSec: Float,
+        maxDriftX: Float = 14f,
+        maxDriftY: Float = 10f,
+        reducedMotion: Boolean = false,
+    ): Pair<Float, Float> {
+        if (reducedMotion || !elapsedSec.isFinite()) return 0f to 0f
+        val x = sin((2.0 * PI * elapsedSec / DRIFT_PERIOD_X_SEC).toFloat()) * maxDriftX.coerceAtLeast(0f)
+        val y = sin((2.0 * PI * elapsedSec / DRIFT_PERIOD_Y_SEC).toFloat() + 0.85f) * maxDriftY.coerceAtLeast(0f)
+        return x to y
+    }
+
+    /**
+     * Smooth dimming curve to preserve OLED longevity and reduce heat during long idle desk sessions.
+     */
+    fun displayBrightnessFactor(
+        sleeping: Boolean,
+        idleSec: Float,
+        thermalLevel: Int,
+    ): Float {
+        val base = when {
+            sleeping -> 0.45f
+            idleSec >= 180f -> 0.72f
+            idleSec >= 90f -> {
+                val t = ((idleSec - 90f) / 90f).coerceIn(0f, 1f)
+                1.0f - 0.28f * t
+            }
+            else -> 1.0f
+        }
+        return if (thermalLevel >= 3) minOf(base, 0.65f) else base
+    }
+
+    /**
+     * Adaptive frame pacing for smooth expressions without cooking the SoC on desk stand.
+     */
+    fun targetFrameIntervalMs(
+        phase: ConversationPhase,
+        expression: RobotExpression,
+        thermalLevel: Int,
+        sleeping: Boolean,
+    ): Long {
+        if (sleeping || thermalLevel >= 3) return 66L // ~15 FPS
+        if (thermalLevel == 2) return 50L // ~20 FPS
+        val highMotion = phase == ConversationPhase.SPEAKING ||
+            phase == ConversationPhase.LISTENING ||
+            expression == RobotExpression.EYE_ROLL ||
+            expression == RobotExpression.SURPRISE ||
+            expression == RobotExpression.CONFUSION
+        return if (highMotion) 16L else 33L // ~60 FPS active / ~30 FPS idle
+    }
+
+    /**
+     * Pauses non-urgent background tasks (reflex warmup, proactive chatter/polling) under heat or low RAM.
+     */
+    fun shouldDeferBackgroundWork(thermalLevel: Int, lowMemory: Boolean): Boolean =
+        thermalLevel >= 3 || lowMemory
+}
+
+/**
+ * Lightweight display-only projection of the mouth and eye rig plus Mini Tess v2.9.0
+ * coordinated expression kinematics (skepticism, eye roll, amusement, confusion,
+ * surprise, boredom, sleep).
  */
 data class RobotFacePose(
     val blinkLeft: Float = 0f,
@@ -26,6 +96,8 @@ data class RobotFacePose(
     val eyeRollAngle: Float = 0f,
     val mouthSkew: Float = 0f,
     val sleeping: Boolean = false,
+    val browRaiseLeft: Float = 0f,
+    val browRaiseRight: Float = 0f,
 ) {
     companion object {
         fun from(pose: AvatarPose, phase: ConversationPhase): RobotFacePose =
@@ -58,6 +130,8 @@ data class RobotFacePose(
             var droopR = 0f
             var browTiltL = 0f
             var browTiltR = 0f
+            var browRaiseL = 0f
+            var browRaiseR = 0f
             var eyeRoll = 0f
             var mouthSkew = 0f
             var sleeping = false
@@ -66,24 +140,44 @@ data class RobotFacePose(
                 RobotExpression.LISTENING -> {
                     browTiltL = -0.15f
                     browTiltR = 0.15f
+                    browRaiseL = 0.25f
+                    browRaiseR = 0.25f
                 }
                 RobotExpression.THINKING -> {
                     gazeX = 0.55f + gazeX * 0.2f
                     gazeY = 0.42f
                     browTiltL = 0.20f
                     browTiltR = -0.28f
+                    browRaiseL = -0.10f
+                    browRaiseR = 0.35f
                 }
                 RobotExpression.SPEAKING -> {
                     browTiltL = 0f
                     browTiltR = 0f
+                    browRaiseL = 0.10f + weight(BlendshapeIndex.BROW_OUTER_UP_L) * 0.4f
+                    browRaiseR = 0.10f + weight(BlendshapeIndex.BROW_OUTER_UP_R) * 0.4f
                 }
                 RobotExpression.SKEPTICISM -> {
                     droopL = 0.36f
                     droopR = 0.04f
                     browTiltL = 0.30f
                     browTiltR = -0.35f
+                    browRaiseL = -0.20f
+                    browRaiseR = 0.65f
                     gazeX = 0.45f
                     mouthSkew = -0.55f
+                }
+                RobotExpression.CONFUSION -> {
+                    droopL = 0.24f
+                    droopR = 0.0f
+                    browTiltL = 0.34f
+                    browTiltR = -0.26f
+                    browRaiseL = -0.15f
+                    browRaiseR = 0.55f
+                    gazeX = -0.34f
+                    gazeY = 0.24f
+                    mouthSkew = 0.42f
+                    smile = 0.08f
                 }
                 RobotExpression.EYE_ROLL -> {
                     // Smooth 1.3s upward-and-across arc before settling into skepticism.
@@ -96,10 +190,14 @@ data class RobotFacePose(
                         gazeY = sin(arc) * 0.95f
                         droopL = 0.26f
                         droopR = 0.26f
+                        browRaiseL = 0.30f
+                        browRaiseR = 0.30f
                     } else {
                         droopL = 0.34f
                         droopR = 0.14f
                         gazeX = 0.5f
+                        browRaiseL = -0.10f
+                        browRaiseR = 0.40f
                     }
                     browTiltL = 0.15f
                     browTiltR = -0.18f
@@ -111,15 +209,21 @@ data class RobotFacePose(
                     droopR = 0.16f
                     browTiltL = -0.18f
                     browTiltR = 0.18f
+                    browRaiseL = 0.35f
+                    browRaiseR = 0.35f
                 }
                 RobotExpression.SURPRISE -> {
                     browTiltL = -0.25f
                     browTiltR = 0.25f
+                    browRaiseL = 0.85f
+                    browRaiseR = 0.85f
                     gazeY = 0.10f
                 }
                 RobotExpression.BOREDOM -> {
                     droopL = 0.48f
                     droopR = 0.48f
+                    browRaiseL = -0.35f
+                    browRaiseR = -0.35f
                     gazeX = -0.38f
                     gazeY = -0.18f
                     smile = 0.05f
@@ -149,6 +253,8 @@ data class RobotFacePose(
                 eyeRollAngle = eyeRoll,
                 mouthSkew = mouthSkew,
                 sleeping = sleeping,
+                browRaiseLeft = browRaiseL.coerceIn(-1f, 1f),
+                browRaiseRight = browRaiseR.coerceIn(-1f, 1f),
             )
         }
     }

@@ -347,6 +347,17 @@ class TessBrain(
         val visibleAcc = StringBuilder()
         val chunker = SentenceChunker(eagerFirstClause = eagerFirstClause)
         val historySnapshot = memory.recentHistory(historyLimit)
+        val fullHistory = memory.recentHistory(100)
+        val recalled = com.talkingtess.avatar.memory.MemoryRecall.selectRelevantHistory(
+            query = cleanUserText,
+            fullHistory = fullHistory,
+            recentWindowCount = historySnapshot.size,
+            maxSnippets = 3,
+        )
+        val memoryContext = com.talkingtess.avatar.memory.MemoryRecall.buildEnrichedMemoryContext(
+            notes = memory.listNotes(),
+            recalledTurns = recalled,
+        )
         val promptUser = if (savedNote != null) {
             "$cleanUserText\n(System note: this note was just saved to the user's local memory notes.)"
         } else {
@@ -358,7 +369,7 @@ class TessBrain(
             modelId = settings.selectedModelId,
             contextSize = settings.contextSize,
             userText = promptUser,
-            memoryContext = memory.formatMemoryContext(),
+            memoryContext = memoryContext,
             history = historySnapshot,
             maxTokens = maxTokens,
             personaOverride = persona,
@@ -816,8 +827,20 @@ class TessBrain(
         historyLimit: Int = 18,
     ): JSONArray {
         val arr = JSONArray()
-        arr.put(JSONObject().put("role", "system").put("content", "$persona ${memory.formatMemoryContext()}"))
-        for (msg in memory.recentHistory(historyLimit)) {
+        val recent = memory.recentHistory(historyLimit)
+        val full = memory.recentHistory(100)
+        val recalled = com.talkingtess.avatar.memory.MemoryRecall.selectRelevantHistory(
+            query = userText,
+            fullHistory = full,
+            recentWindowCount = recent.size,
+            maxSnippets = 3,
+        )
+        val memContext = com.talkingtess.avatar.memory.MemoryRecall.buildEnrichedMemoryContext(
+            notes = memory.listNotes(),
+            recalledTurns = recalled,
+        )
+        arr.put(JSONObject().put("role", "system").put("content", "$persona\n\n$memContext"))
+        for (msg in recent) {
             arr.put(JSONObject().put("role", msg.role).put("content", msg.content))
         }
         arr.put(JSONObject().put("role", "user").put("content", userText))
@@ -826,9 +849,26 @@ class TessBrain(
 
     private fun tryExtractNote(userText: String): String? {
         val lower = userText.lowercase()
-        for (prefix in listOf("remember that ", "remember ", "note that ", "save note ")) {
+        val prefixes = listOf(
+            "remember that ",
+            "remember my ",
+            "remember ",
+            "don't forget that ",
+            "don't forget ",
+            "dont forget that ",
+            "dont forget ",
+            "note that ",
+            "save note ",
+            "save this joke: ",
+            "save joke: ",
+        )
+        for (prefix in prefixes) {
             if (lower.startsWith(prefix) && userText.length > prefix.length + 3) {
-                val note = userText.substring(prefix.length).trim()
+                val note = if (prefix == "remember my ") {
+                    "my " + userText.substring(prefix.length).trim()
+                } else {
+                    userText.substring(prefix.length).trim()
+                }
                 return runCatching {
                     memory.addNote(note)
                     note

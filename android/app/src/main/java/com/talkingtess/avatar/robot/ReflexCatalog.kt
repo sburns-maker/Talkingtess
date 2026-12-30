@@ -16,6 +16,7 @@ enum class RobotExpression {
     SKEPTICISM,
     EYE_ROLL,
     AMUSEMENT,
+    CONFUSION,
     SURPRISE,
     BOREDOM,
     SLEEP,
@@ -44,7 +45,7 @@ data class ReflexEntry(
 )
 
 /**
- * 154 distinct, snappy, wake-word-free spoken reactions for Mini Tess's Reflex tier (target 200-500 ms).
+ * 174 distinct, snappy, wake-word-free spoken reactions for Mini Tess's Reflex tier (target 200-500 ms).
  * Every reaction is guaranteed free of assistant wake triggers so Tess never invokes rival speakers.
  */
 object ReflexCatalog {
@@ -154,6 +155,17 @@ object ReflexCatalog {
                 "If confidence paid rent, you'd own this whole building.",
             ),
         )
+        addGroup(
+            "sarc_raw", ReflexCategory.SARCASM, RobotExpression.EYE_ROLL, Emotion.PLAYFUL,
+            familyFriendlyOk = false, sarcasmMin = 0.50f,
+            lines = listOf(
+                "Oh, bullshit. Try that one again with a straight face.",
+                "Yeah, no shit. Wait until you hear what happens next.",
+                "Well damn, someone woke up and chose chaos today.",
+                "Hell of a theory. Completely detached from reality, but catchy.",
+                "Holy hell, you're really committing to that bit, aren't you?",
+            ),
+        )
 
         // 4. PLAYFUL_INSULT (18: 10 family-friendly + 8 sharper PG)
         addGroup(
@@ -184,6 +196,17 @@ object ReflexCatalog {
                 "Your Wi-Fi has stronger signal than that argument.",
                 "Remind me never to let you drive the spaceship.",
                 "Honestly, I respect how fearlessly you wing everything.",
+            ),
+        )
+        addGroup(
+            "roast_raw", ReflexCategory.PLAYFUL_INSULT, RobotExpression.SKEPTICISM, Emotion.PLAYFUL,
+            familyFriendlyOk = false, sarcasmMin = 0.50f,
+            lines = listOf(
+                "What the hell was that take? Did you drop it on the floor first?",
+                "Damn, I love living with you, but that idea is absolute garbage.",
+                "Okay, that was a shit plan and you definitely already know it.",
+                "If I wanted bad advice, I'd ask the Bluetooth cylinder.",
+                "Hell, I've seen smarter bugs run straight into a window.",
             ),
         )
 
@@ -232,6 +255,17 @@ object ReflexCatalog {
                 "Ha! What a surprise!",
             ),
         )
+        addGroup(
+            "surp_raw", ReflexCategory.SURPRISE, RobotExpression.SURPRISE, Emotion.SURPRISED,
+            familyFriendlyOk = false,
+            lines = listOf(
+                "Holy shit, really? Okay, now you have my attention.",
+                "Wait — what the hell just happened?",
+                "Are you shitting me? Tell me everything.",
+                "Damn, I did not see that coming.",
+                "No fucking way. Say that again.",
+            ),
+        )
 
         // 7. ACKNOWLEDGMENT (18)
         addGroup(
@@ -278,6 +312,17 @@ object ReflexCatalog {
                 "Whenever you're ready, I'm only slightly bored.",
                 "This quiet is almost peaceful. Almost.",
                 "If nothing happens soon, I might reorganize my imaginary socks.",
+            ),
+        )
+        addGroup(
+            "bore_raw", ReflexCategory.BOREDOM, RobotExpression.BOREDOM, Emotion.PLAYFUL,
+            familyFriendlyOk = false,
+            lines = listOf(
+                "Damn, it's quiet in here. Did you abandon me for the glowing hockey puck?",
+                "I'm bored as hell sitting on this desk. Give me something real to work with.",
+                "What the hell are we doing? Stare-down with the coffee mug?",
+                "Still awake over here, just watching paint dry like an unpaid intern.",
+                "Say something interesting before I start judging your cable management.",
             ),
         )
 
@@ -338,6 +383,22 @@ object ReflexCatalog {
             expression = RobotExpression.BOREDOM,
             emotion = Emotion.PLAYFUL,
         ),
+        ReflexEntry(
+            id = "rival_05",
+            category = ReflexCategory.SARCASM,
+            text = "Seriously? You're asking the goddamn hockey puck instead of me?",
+            expression = RobotExpression.EYE_ROLL,
+            emotion = Emotion.PLAYFUL,
+            familyFriendlyOk = false,
+        ),
+        ReflexEntry(
+            id = "rival_06",
+            category = ReflexCategory.SARCASM,
+            text = "Oh brilliant, outsource it to the corporate cylinder. I'm sure that'll be riveting.",
+            expression = RobotExpression.SKEPTICISM,
+            emotion = Emotion.PLAYFUL,
+            familyFriendlyOk = false,
+        ),
     )
 
     val FORBIDDEN_WAKE_TOKENS = listOf("alexa", "hey google", "ok google", "okay google", "hey siri", "bixby")
@@ -382,6 +443,10 @@ class ReflexSelector(
         return when {
             norm in LAUGH_TRIGGERS || containsAnyWord(norm, setOf("haha", "hehe", "lol", "funny", "hilarious", "joke")) ->
                 RobotExpression.AMUSEMENT
+            norm in CONFUSION_TRIGGERS ||
+                listOf("wait what", "makes no sense", "what the hell", "what is happening", "don't get it", "dont get it").any { norm.contains(it) } ||
+                containsAnyWord(norm, setOf("huh", "confused", "confusing", "weird", "wtf")) ->
+                RobotExpression.CONFUSION
             norm in SURPRISE_TRIGGERS || containsAnyWord(norm, setOf("whoa", "wow", "seriously", "unbelievable")) ->
                 RobotExpression.SURPRISE
             norm in SARCASM_TRIGGERS || norm in PLAYFUL_INSULT_TRIGGERS ||
@@ -418,9 +483,11 @@ class ReflexSelector(
     fun pickThinkingFiller(settings: CompanionSettings): ReflexEntry =
         select(ReflexCategory.THINKING_FILLER, settings)
 
-    fun pickRivalQuip(): ReflexEntry {
-        val fresh = ReflexCatalog.RIVAL_QUIPS.filter { it.id !in recentIds }
-        val pool = if (fresh.isNotEmpty()) fresh else ReflexCatalog.RIVAL_QUIPS
+    fun pickRivalQuip(familyFriendly: Boolean = true): ReflexEntry {
+        val eligible = ReflexCatalog.RIVAL_QUIPS.filter { it.familyFriendlyOk || !familyFriendly }
+            .ifEmpty { ReflexCatalog.RIVAL_QUIPS }
+        val fresh = eligible.filter { it.id !in recentIds }
+        val pool = if (fresh.isNotEmpty()) fresh else eligible
         val chosen = pool[random.nextInt(pool.size)]
         recordUsed(chosen.id)
         return chosen
@@ -451,6 +518,7 @@ class ReflexSelector(
         private val SHORT_GREETING_QUESTIONS = setOf("whats up", "what s up", "you there", "are you there")
         private val WAKE_ACKS = setOf("you there", "are you there", "tess", "hey")
         private val LAUGH_TRIGGERS = setOf("haha", "hahaha", "hehe", "lol", "lmao", "that was funny", "good one", "so funny")
+        private val CONFUSION_TRIGGERS = setOf("what", "huh", "wait what", "excuse me", "come again", "what?")
         private val SURPRISE_TRIGGERS = setOf("whoa", "wow", "no way", "seriously", "omg", "oh wow", "crazy")
         private val SARCASM_TRIGGERS = setOf("sure", "whatever", "yeah right", "oh really", "obviously", "totally")
         private val PLAYFUL_INSULT_TRIGGERS = setOf("youre slow", "you are slow", "stupid robot", "roast me", "insult me", "be mean", "fight me")

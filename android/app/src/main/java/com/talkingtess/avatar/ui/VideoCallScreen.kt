@@ -16,7 +16,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -89,16 +88,13 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.talkingtess.avatar.CallUiState
@@ -1087,11 +1083,27 @@ private fun SettingsSheet(
             onValueChangeFinished = { onSaveSettings(draft) },
             valueRange = 0f..1f,
         )
-        SettingSwitchRow("Family-friendly personality", draft.familyFriendly) {
+        SettingSwitchRow("Family-friendly personality (off allows profanity)", draft.familyFriendly) {
             draft = draft.copy(familyFriendly = it); onSaveSettings(draft)
         }
         SettingSwitchRow("Quiet hours (${draft.quietHoursStart}:00–${draft.quietHoursEnd}:00)", draft.quietHoursEnabled) {
             draft = draft.copy(quietHoursEnabled = it); onSaveSettings(draft)
+        }
+        SettingSwitchRow("Proactive news · CNN, BBC, Guardian", draft.proactiveNewsEnabled) {
+            draft = draft.copy(proactiveNewsEnabled = it); onSaveSettings(draft)
+        }
+        SettingSwitchRow("Spontaneous desk banter (mic off)", draft.deskBanterEnabled) {
+            draft = draft.copy(deskBanterEnabled = it); onSaveSettings(draft)
+        }
+        OutlinedTextField(
+            value = draft.defaultWeatherCity,
+            onValueChange = { draft = draft.copy(defaultWeatherCity = it) },
+            label = { Text("Default weather city (optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedButton(onClick = { onSaveSettings(draft.copy(defaultWeatherCity = draft.defaultWeatherCity.trim())) }) {
+            Text("Save weather city", color = TextPrimary, fontSize = 12.sp)
         }
         SettingSwitchRow("Instant Reflex mode (cached natural clips)", draft.reflexModeEnabled) {
             draft = draft.copy(reflexModeEnabled = it); onSaveSettings(draft)

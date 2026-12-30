@@ -241,6 +241,7 @@ class HeadActuatorBridge(
             RobotExpression.SKEPTICISM -> Triple(-8f, 4f, 85f)
             RobotExpression.EYE_ROLL -> Triple(10f, 9f, 110f)
             RobotExpression.AMUSEMENT -> Triple(0f, 5f, 120f)
+            RobotExpression.CONFUSION -> Triple(-10f, 6f, 80f)
             RobotExpression.SPEAKING, RobotExpression.NEUTRAL -> Triple(0f, 0f, 90f)
         }
         return Esp32ServoProtocol.clamp(
