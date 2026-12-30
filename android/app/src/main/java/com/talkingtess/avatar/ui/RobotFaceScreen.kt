@@ -225,6 +225,25 @@ fun RobotFaceScreen(
                             },
                         )
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Spontaneous desk banter (mic off)", modifier = Modifier.weight(1f))
+                        Switch(checked = s.deskBanterEnabled, onCheckedChange = { viewModel.updateSettings(s.copy(deskBanterEnabled = it)) })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Proactive news · two sources", modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = s.proactiveNewsEnabled,
+                            onCheckedChange = { viewModel.updateSettings(s.copy(proactiveNewsEnabled = it)) },
+                        )
+                    }
+                    Text("Opt in to periodic, corroborated headline alerts while the face is open. No camera or mic required. Quiet hours apply. Stop pauses proactive speech; reopen the face or toggle a feature back on to resume.", fontSize = 11.sp)
+                    OutlinedButton(onClick = {
+                        companionSettings = false
+                        viewModel.checkNewsNow()
+                    }) { Text("Check news now") }
+                    Text(state.newsStatus, fontSize = 11.sp)
+                    if (state.newsFirstLink.isNotBlank()) TextButton(onClick = { runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(state.newsFirstLink))) } }) { Text("Read first source") }
+                    if (state.newsSecondLink.isNotBlank()) TextButton(onClick = { runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(state.newsSecondLink))) } }) { Text("Read second source") }
                     Text("Personality", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -330,7 +349,7 @@ fun RobotFaceScreen(
                 Spacer(Modifier.weight(1f))
                 Text(phaseLabel, color = accent, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = onExit) { Text("Exit robot") }
+                TextButton(onClick = onExit) { Text("Settings") }
             }
 
             Canvas(
