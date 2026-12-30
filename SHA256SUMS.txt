@@ -1,0 +1,1 @@
+10337aa2c16e7fca89fa5f2d51c8b94c37cb3e5ae11729c0a75abbbdfdad511a  TalkingTess-v2.9.0-mini-tess-arm64-signed.apk
