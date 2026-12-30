@@ -55,6 +55,8 @@ import com.talkingtess.avatar.speech.VoiceModelDownloadManager
 import com.talkingtess.avatar.speech.VoicePlaybackConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import com.talkingtess.avatar.news.NewsRadar
+import com.talkingtess.avatar.news.NewsMatch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -88,6 +90,9 @@ data class CallUiState(
     val robotAmbientLook: Boolean = false,
     val robotExpression: RobotExpression = RobotExpression.NEUTRAL,
     val cloudKeyMasked: String = "Not configured",
+    val newsStatus: String = "News radar off",
+    val newsFirstLink: String = "",
+    val newsSecondLink: String = "",
 )
 
 class TessViewModel(application: Application) : AndroidViewModel(application) {
@@ -150,6 +155,119 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeReplyJob: Job? = null
     private var robotMode = false
+    private var appResumed = false
+    private var newsPaused = false
+    private var newsJob: Job? = null
+    private val newsRadar = NewsRadar()
+    private val newsPrefs = application.getSharedPreferences("mini_tess_news", android.content.Context.MODE_PRIVATE)
+    private var nextNewsCheck = 0L
+    private var pendingNews: NewsMatch? = null
+    private var pendingNewsAt = 0L
+
+    fun onAppResumed() {
+        appResumed = true
+        newsPaused = false
+        startNewsLoop()
+    }
+
+    fun onAppPaused() {
+        appResumed = false
+        stopAllAudio()
+    }
+
+    private fun canAnnounceNews(): Boolean {
+        val state = _uiState.value
+        val s = state.settings
+        return appResumed && robotMode && !newsPaused && s.proactiveNewsEnabled &&
+            s.speakReplies && s.spontaneityLevel > 0f &&
+            !initiative.quiet(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
+            state.phase == ConversationPhase.IDLE && state.robotLookRequest == 0L &&
+            !speechController.isSpeakingNow() && (activeReplyJob?.isActive != true) &&
+            initiative.idleDurationMs(SystemClock.elapsedRealtime()) >= 60_000L
+    }
+
+    private fun seenNews(match: NewsMatch): Boolean =
+        newsPrefs.getStringSet("seen", emptySet()).orEmpty().contains(match.key)
+
+    private fun recordNews(match: NewsMatch) {
+        val keys = newsPrefs.getStringSet("seen", emptySet()).orEmpty().toMutableSet()
+        if (keys.size >= 200) keys.clear()
+        keys.add(match.key)
+        newsPrefs.edit().putStringSet("seen", keys).apply()
+    }
+
+    private fun announcePendingNews(): Boolean {
+        val match = pendingNews ?: return false
+        if (SystemClock.elapsedRealtime() - pendingNewsAt > 20 * 60_000L || seenNews(match)) {
+            pendingNews = null
+            return false
+        }
+        if (!canAnnounceNews()) return false
+        pendingNews = null
+        recordNews(match)
+        initiative.activity(SystemClock.elapsedRealtime())
+        _uiState.update { it.copy(newsStatus = match.attribution, newsFirstLink = match.first.link, newsSecondLink = match.second.link) }
+        speakRobotLine(match.spokenLine(_uiState.value.settings.familyFriendly), Emotion.CURIOUS, unsolicited = true)
+        return true
+    }
+
+    private fun startNewsLoop() {
+        if (newsJob?.isActive == true) return
+        newsJob = viewModelScope.launch {
+            while (appResumed && robotMode && !newsPaused && (_uiState.value.settings.proactiveNewsEnabled || _uiState.value.settings.deskBanterEnabled)) {
+                val s = _uiState.value.settings
+                val now = SystemClock.elapsedRealtime()
+                if (s.proactiveNewsEnabled && !initiative.quiet(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
+                    now >= nextNewsCheck && (_uiState.value.phase == ConversationPhase.IDLE ||
+                    _uiState.value.robotWaitingForWake)) {
+                    nextNewsCheck = now + 20 * 60_000L
+                    val found = newsRadar.find().firstOrNull { !seenNews(it) }
+                    if (appResumed && robotMode && !newsPaused && _uiState.value.settings.proactiveNewsEnabled) {
+                        pendingNews = found
+                        pendingNewsAt = SystemClock.elapsedRealtime()
+                        _uiState.update { it.copy(newsStatus = if (found == null) "No new corroborated headline" else "New headline ready · two sources") }
+                    }
+                }
+                val announced = announcePendingNews()
+                val state = _uiState.value
+                if (!announced && s.deskBanterEnabled && !state.robotArmed && s.speakReplies &&
+                    state.phase == ConversationPhase.IDLE && state.robotLookRequest == 0L &&
+                    !speechController.isSpeakingNow() && activeReplyJob?.isActive != true) {
+                    initiative.idle(SystemClock.elapsedRealtime(), localHour(), s.quietHoursEnabled,
+                        s.quietHoursStart, s.quietHoursEnd, s.spontaneityLevel)?.let {
+                        speakRobotLine(it, Emotion.PLAYFUL, unsolicited = true, expression = RobotExpression.AMUSEMENT)
+                    }
+                }
+                if (_uiState.value.phase == ConversationPhase.IDLE && !state.robotArmed) {
+                    _uiState.update { it.copy(robotExpression = idleRobotExpr()) }
+                }
+                delay(15_000L)
+            }
+        }
+    }
+
+    fun checkNewsNow() {
+        if (!appResumed || !robotMode) return
+        localLlmService.cancelGeneration()
+        kokoroTtsService.cancelSynthesis()
+        activeReplyJob?.cancel()
+        robotRetryJob?.cancel()
+        speechController.stopListening()
+        speechController.stopSpeaking()
+        animationController.phase = ConversationPhase.THINKING
+        _uiState.update { it.copy(phase = ConversationPhase.THINKING, robotWaitingForWake = false,
+            statusText = "Checking news…", newsStatus = "Checking two independent feeds") }
+        activeReplyJob = viewModelScope.launch {
+            val best = newsRadar.find().firstOrNull()
+            if (!appResumed || !robotMode) return@launch
+            val line = best?.spokenLine(_uiState.value.settings.familyFriendly)
+                ?: "I couldn't confirm a fresh matching headline from both feeds. No guessing."
+            if (best != null) recordNews(best)
+            _uiState.update { it.copy(newsStatus = best?.attribution ?: "No corroborated headline available", newsFirstLink = best?.first?.link.orEmpty(), newsSecondLink = best?.second?.link.orEmpty()) }
+            speakRobotLine(line, Emotion.THOUGHTFUL)
+        }
+    }
+
     private var robotArmedUntil = 0L
     private var robotFollowUpUntil = 0L
     private var robotRetryJob: Job? = null
@@ -300,6 +418,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 history = memoryStore.recentHistory(30),
                 sourceLabel = resolveSourceLabel(loadedSettings),
                 cloudKeyMasked = credentialVault.maskedSummary(),
+                newsStatus = if (loadedSettings.proactiveNewsEnabled) "News radar enabled" else "News radar off",
             )
         }
         TessDiagnostics.record(
@@ -526,6 +645,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             initiative.reset(SystemClock.elapsedRealtime())
             _uiState.update { it.copy(robotExpression = idleRobotExpr()) }
             prewarmForRobotMode()
+            newsPaused = false
+            startNewsLoop()
         } else {
             reflexAudioCache.pauseWarmup()
             _uiState.update { it.copy(robotExpression = RobotExpression.NEUTRAL) }
@@ -571,6 +692,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         stopAllAudio()
+        newsPaused = false
+        startNewsLoop()
         initiative.reset(SystemClock.elapsedRealtime())
         echoGuard.reset()
         robotArmedUntil = SystemClock.elapsedRealtime() + 10 * 60_000L
@@ -602,6 +725,7 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 disarmRobot()
                 _uiState.update { it.copy(statusText = "Wake session ended · tap Arm") }
             } else {
+                if (announcePendingNews()) return@launch
                 val state = _uiState.value
                 val s = state.settings
                 if (tickNow >= robotFollowUpUntil && state.robotCompanion && s.speakReplies && s.spontaneityLevel > 0f) {
@@ -886,6 +1010,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAllAudio() {
+        newsPaused = true
+        newsJob?.cancel()
+        newsJob = null
+        pendingNews = null
         disarmRobot()
         _uiState.update { it.copy(robotLookRequest = 0L, robotAmbientLook = false) }
         localLlmService.cancelGeneration()
@@ -907,6 +1035,10 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     fun sendMessage(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty()) return
+        if (robotMode && NewsRadar.isNewsRequest(text)) {
+            checkNewsNow()
+            return
+        }
         robotUnsolicitedSpeech = false
         initiative.activity(SystemClock.elapsedRealtime())
         localLlmService.cancelGeneration()
@@ -1138,6 +1270,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(updated: CompanionSettings) {
+        val oldNews = _uiState.value.settings.proactiveNewsEnabled
+        val oldBanter = _uiState.value.settings.deskBanterEnabled
         brain.clearReachabilityCache()
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
@@ -1153,7 +1287,17 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 settings = updated,
                 sourceLabel = resolveSourceLabel(updated),
+                newsStatus = if (!updated.proactiveNewsEnabled) "News radar off" else if (!oldNews) "News radar enabled" else it.newsStatus,
             )
+        }
+        if (!updated.proactiveNewsEnabled) pendingNews = null
+        if (!updated.proactiveNewsEnabled && !updated.deskBanterEnabled) {
+            newsJob?.cancel()
+            newsJob = null
+        } else if ((!oldNews && updated.proactiveNewsEnabled) || (!oldBanter && updated.deskBanterEnabled)) {
+            newsPaused = false
+            nextNewsCheck = 0L
+            startNewsLoop()
         }
     }
 
