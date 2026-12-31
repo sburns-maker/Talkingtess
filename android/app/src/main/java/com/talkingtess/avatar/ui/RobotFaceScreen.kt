@@ -327,6 +327,10 @@ fun RobotFaceScreen(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Autonomous companion mode", modifier = Modifier.weight(1f))
+                        Switch(checked = s.autonomyEnabled, onCheckedChange = { viewModel.updateSettings(s.copy(autonomyEnabled = it)) })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Spontaneous desk banter (mic off)", modifier = Modifier.weight(1f))
                         Switch(checked = s.deskBanterEnabled, onCheckedChange = { viewModel.updateSettings(s.copy(deskBanterEnabled = it)) })
                     }
@@ -773,6 +777,20 @@ fun RobotFaceScreen(
             }
             if (camActive) {
                 PrivacyPill(dotColor = Color(0xFFFBBF24), label = "CAM")
+            }
+            if (state.esp32LiveArmed) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFFD32F2F))
+                        .clickable { viewModel.triggerEmergencyMotionStop() }
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("E-STOP", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                }
+            } else if (state.esp32EstopLatched) {
+                PrivacyPill(dotColor = Color(0xFFEF4444), label = "ESTOP")
             }
         }
 

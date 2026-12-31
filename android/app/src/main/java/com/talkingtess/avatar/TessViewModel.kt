@@ -20,9 +20,15 @@ import com.talkingtess.avatar.diagnostics.LatencySummary
 import com.talkingtess.avatar.diagnostics.LatencyTracker
 import com.talkingtess.avatar.diagnostics.ResponseTier
 import com.talkingtess.avatar.diagnostics.TessDiagnostics
+import com.talkingtess.avatar.hardware.ActuatorConnectionState
+import com.talkingtess.avatar.hardware.AndroidBleHeadActuatorTransport
+import com.talkingtess.avatar.hardware.BleDeviceCandidate
 import com.talkingtess.avatar.hardware.DeviceProfile
 import com.talkingtess.avatar.hardware.DeviceProfileTier
 import com.talkingtess.avatar.hardware.HeadActuatorBridge
+import com.talkingtess.avatar.hardware.HeadGesture
+import com.talkingtess.avatar.hardware.HeadMotionController
+import com.talkingtess.avatar.hardware.ServoCalibrationConfig
 import com.talkingtess.avatar.lipsync.LipSyncEngine
 import com.talkingtess.avatar.llm.CpuWorkloadCoordinator
 import com.talkingtess.avatar.llm.DeviceResourceMonitor
@@ -42,6 +48,8 @@ import com.talkingtess.avatar.news.InternetLookupService
 import com.talkingtess.avatar.news.NewsMatch
 import com.talkingtess.avatar.news.NewsMatchRules
 import com.talkingtess.avatar.news.NewsRadar
+import com.talkingtess.avatar.robot.AutonomyAction
+import com.talkingtess.avatar.robot.AutonomyScheduler
 import com.talkingtess.avatar.robot.ReflexEntry
 import com.talkingtess.avatar.robot.ReflexSelector
 import com.talkingtess.avatar.robot.RobotCommands
@@ -99,6 +107,15 @@ data class CallUiState(
     val newsFirstLink: String = "",
     val newsSecondLink: String = "",
     val newsLinks: List<Pair<String, String>> = emptyList(),
+    // v2.9.1 ESP32 enclosure & autonomy state
+    val esp32Status: String = "Hardware disabled (software-only)",
+    val esp32Connected: Boolean = false,
+    val esp32LiveArmed: Boolean = false,
+    val esp32EstopLatched: Boolean = false,
+    val esp32SimulatedYaw: Float = 0f,
+    val esp32SimulatedPitch: Float = 0f,
+    val esp32DiscoveredDevices: List<BleDeviceCandidate> = emptyList(),
+    val autonomyStatus: String = "Autonomy off",
 )
 
 class TessViewModel(application: Application) : AndroidViewModel(application) {
@@ -113,12 +130,26 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     val credentialVault = AndroidKeystoreCredentialVault(application)
     val cloudUsageTracker = CloudUsageTracker(SharedPrefsUsageStore(application))
 
-    // Hardware profile & optional ESP32 BLE head actuator bridge (safe software-only default)
+    // Hardware profile & isolated ESP32 pan/tilt controller (simulated mode default, live motion locked until calibrated)
     val deviceProfile: DeviceProfileTier = DeviceProfile.detect(
         totalRamMb = resourceMonitor.snapshot().totalRamMb,
         cpuCores = resourceMonitor.snapshot().cpuCores,
     )
     val headActuator = HeadActuatorBridge()
+    val bleActuator = AndroidBleHeadActuatorTransport(
+        context = application,
+        onUnexpectedDisconnect = {
+            _uiState.update {
+                it.copy(
+                    esp32Connected = false,
+                    esp32LiveArmed = false,
+                    esp32Status = "BLE connection lost — reconnecting…",
+                )
+            }
+        },
+    )
+    val headMotionController = HeadMotionController(bleTransport = bleActuator)
+    private val autonomyScheduler = AutonomyScheduler()
 
     // On-device LLM (Qwen3 via llama.cpp)
     val downloadManager = ModelDownloadManager(application)
@@ -249,8 +280,9 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 newsLinks = match.links,
             )
         }
-        val line = match.spokenLine(_uiState.value.settings.familyFriendly, openerVariant = newsOpenerCounter++)
+        val line = match.spokenLine(_uiState.value.settings.familyFriendly, openerVariant = newsOpenerCounter++, localHour = localHour())
         echoGuard.recordTessSpeech(line, SystemClock.elapsedRealtime())
+        headMotionController.triggerGesture(HeadGesture.GREETING_PERK)
         speakRobotLine(line, Emotion.SURPRISED, unsolicited = true, expression = RobotExpression.SURPRISE)
         return true
     }
@@ -258,58 +290,71 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     private fun startNewsLoop() {
         if (newsJob?.isActive == true) return
         newsJob = viewModelScope.launch {
-            while (appResumed && robotMode && !newsPaused && (_uiState.value.settings.proactiveNewsEnabled || _uiState.value.settings.deskBanterEnabled)) {
+            while (appResumed && robotMode && !newsPaused &&
+                (_uiState.value.settings.proactiveNewsEnabled ||
+                    _uiState.value.settings.deskBanterEnabled ||
+                    _uiState.value.settings.autonomyEnabled)
+            ) {
                 val s = _uiState.value.settings
                 val now = SystemClock.elapsedRealtime()
+                val wallNow = System.currentTimeMillis()
                 val snap = resourceMonitor.snapshot()
                 val deferBg = DeskDisplayPolicy.shouldDeferBackgroundWork(snap.thermalLevel, snap.lowMemory)
+                val pollIntervalMs = s.newsPollIntervalMinutes.coerceIn(10, 120) * 60_000L
+
                 if (!deferBg && s.proactiveNewsEnabled &&
-                    !initiative.quiet(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
+                    !autonomyScheduler.isQuietHour(localHour(), s.quietHoursEnabled, s.quietHoursStart, s.quietHoursEnd) &&
                     now >= nextNewsCheck && (_uiState.value.phase == ConversationPhase.IDLE ||
                         _uiState.value.robotWaitingForWake)
                 ) {
-                    nextNewsCheck = now + 20 * 60_000L
-                    val matches = newsRadar.find()
-                    val found = matches.firstOrNull {
+                    nextNewsCheck = now + pollIntervalMs
+                    val cacheSnap = newsRadar.findWithCache(nowMs = wallNow, cacheTtlMs = minOf(pollIntervalMs / 2, 5 * 60_000L))
+                    val found = cacheSnap.matches.firstOrNull {
                         !seenNews(it) && it.significanceScore >= NewsMatchRules.MIN_PROACTIVE_SIGNIFICANCE
                     }
                     if (appResumed && robotMode && !newsPaused && _uiState.value.settings.proactiveNewsEnabled) {
                         pendingNews = found
                         pendingNewsAt = SystemClock.elapsedRealtime()
+                        val cacheTag = if (cacheSnap.fromFallbackCache) " (cached)" else ""
                         _uiState.update {
                             it.copy(
                                 newsStatus = when {
-                                    found != null -> "Breaking alert ready · ${found.attribution}"
-                                    matches.isEmpty() -> "No new corroborated headline (CNN/BBC/Guardian)"
-                                    else -> "No major new breaking story (threshold met: 0)"
+                                    found != null -> "Breaking alert ready · ${found.attributionWithTimestamp(wallNow)}$cacheTag"
+                                    cacheSnap.matches.isEmpty() -> "No new corroborated headline (CNN/BBC/Guardian)$cacheTag"
+                                    else -> "No major new breaking story$cacheTag"
                                 },
                             )
                         }
                     }
                 }
-                val announced = announcePendingNews()
+
                 val state = _uiState.value
-                if (!deferBg && !announced && s.deskBanterEnabled && !state.robotArmed && s.speakReplies &&
-                    state.phase == ConversationPhase.IDLE && state.robotLookRequest == 0L &&
-                    !speechController.isSpeakingNow() && activeReplyJob?.isActive != true
-                ) {
-                    initiative.idleWithContext(
-                        now = SystemClock.elapsedRealtime(),
-                        hour = localHour(),
-                        quietEnabled = s.quietHoursEnabled,
-                        quietStart = s.quietHoursStart,
-                        quietEnd = s.quietHoursEnd,
-                        spontaneityLevel = s.spontaneityLevel,
-                        familyFriendly = s.familyFriendly,
-                        notes = state.notes,
-                        recentHistory = state.history,
-                        lastNewsHeadline = lastAnnouncedHeadline,
-                    )?.let {
-                        speakRobotLine(it, Emotion.PLAYFUL, unsolicited = true, expression = RobotExpression.AMUSEMENT)
+                val action = autonomyScheduler.evaluateTick(
+                    nowMs = SystemClock.elapsedRealtime(),
+                    localHour = localHour(),
+                    phase = state.phase,
+                    isSpeakingNow = speechController.isSpeakingNow() || activeReplyJob?.isActive == true,
+                    isCameraBusy = state.robotLookRequest != 0L,
+                    thermalLevel = snap.thermalLevel,
+                    lowMemory = snap.lowMemory,
+                    settings = s,
+                    notes = state.notes,
+                    recentHistory = state.history,
+                    pendingNews = if (!state.robotArmed) pendingNews else null,
+                    lastNewsHeadline = lastAnnouncedHeadline,
+                )
+                when (action) {
+                    is AutonomyAction.SpeakNews -> announcePendingNews()
+                    is AutonomyAction.SpeakSpontaneous -> {
+                        headMotionController.triggerGesture(action.gesture)
+                        speakRobotLine(action.line, Emotion.PLAYFUL, unsolicited = true, expression = action.expression)
                     }
-                }
-                if (_uiState.value.phase == ConversationPhase.IDLE && !state.robotArmed) {
-                    _uiState.update { it.copy(robotExpression = idleRobotExpr()) }
+                    is AutonomyAction.UpdateExpression -> {
+                        if (_uiState.value.phase == ConversationPhase.IDLE && !state.robotArmed) {
+                            _uiState.update { it.copy(robotExpression = action.expression) }
+                        }
+                    }
+                    AutonomyAction.None -> Unit
                 }
                 delay(15_000L)
             }
@@ -334,17 +379,20 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         activeReplyJob = viewModelScope.launch {
-            val best = newsRadar.find().firstOrNull()
+            val wallNow = System.currentTimeMillis()
+            val cacheSnap = newsRadar.findWithCache(nowMs = wallNow, forceRefresh = true)
+            val best = cacheSnap.matches.firstOrNull()
             if (!appResumed || !robotMode) return@launch
-            val line = best?.spokenLine(_uiState.value.settings.familyFriendly, openerVariant = newsOpenerCounter++)
+            val line = best?.spokenLine(_uiState.value.settings.familyFriendly, openerVariant = newsOpenerCounter++, localHour = localHour())
                 ?: "I couldn't confirm a fresh matching headline across at least two of CNN, BBC News, and The Guardian. Not going to make anything up."
             if (best != null) {
                 recordNews(best)
                 lastAnnouncedHeadline = best.first.title
             }
+            val cacheTag = if (cacheSnap.fromFallbackCache) " (cached offline)" else ""
             _uiState.update {
                 it.copy(
-                    newsStatus = best?.attribution ?: "No corroborated headline available",
+                    newsStatus = (best?.attributionWithTimestamp(wallNow) ?: "No corroborated headline available") + cacheTag,
                     newsFirstLink = best?.first?.link.orEmpty(),
                     newsSecondLink = best?.second?.link.orEmpty(),
                     newsLinks = best?.links.orEmpty(),
@@ -545,6 +593,31 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         val loadedSettings = memoryStore.loadSettings()
         animationController.reducedMotion = loadedSettings.reducedMotion
         headActuator.enabled = loadedSettings.esp32HeadEnabled
+        syncHeadControllerFromSettings(loadedSettings)
+        viewModelScope.launch {
+            bleActuator.discoveredDevices.collect { devices ->
+                _uiState.update { it.copy(esp32DiscoveredDevices = devices) }
+            }
+        }
+        viewModelScope.launch {
+            bleActuator.stateFlow.collect { connState ->
+                if (!_uiState.value.settings.esp32SimulatedMode) {
+                    _uiState.update {
+                        it.copy(
+                            esp32Connected = connState == ActuatorConnectionState.CONNECTED,
+                            esp32Status = headMotionController.statusText,
+                        )
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            bleActuator.statusFlow.collect { text ->
+                if (!_uiState.value.settings.esp32SimulatedMode && !headMotionController.estopLatched) {
+                    _uiState.update { it.copy(esp32Status = text) }
+                }
+            }
+        }
         localLlmService.syncCatalogStatus(loadedSettings.selectedModelId)
         kokoroTtsService.syncCatalogStatus(loadedSettings.selectedVoicePackId, loadedSettings.selectedVoiceId)
         reflexAudioCache.refreshProgress(
@@ -648,16 +721,129 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
         reflexAudioCache.startBackgroundWarmup(s.selectedVoicePackId, s.selectedVoiceId, s.speechSpeed)
     }
 
-    // ESP32 actuator hook (safe no-op when disabled or disconnected)
-    fun pushActuatorPose(pose: AvatarPose, expression: RobotExpression) {
-        headActuator.maybeSendPose(pose, expression)
+    private fun syncHeadControllerFromSettings(s: CompanionSettings) {
+        headMotionController.enabled = s.esp32HeadEnabled
+        headMotionController.setSimulatedMode(s.esp32SimulatedMode)
+        headMotionController.calibration = ServoCalibrationConfig(
+            panPin = s.esp32PanPin,
+            tiltPin = s.esp32TiltPin,
+            panMinDeg = s.esp32PanMinDeg,
+            panMaxDeg = s.esp32PanMaxDeg,
+            tiltMinDeg = s.esp32TiltMinDeg,
+            tiltMaxDeg = s.esp32TiltMaxDeg,
+            panCenterOffsetDeg = s.esp32PanNeutralOffsetDeg,
+            tiltCenterOffsetDeg = s.esp32TiltNeutralOffsetDeg,
+            invertPan = s.esp32InvertPan,
+            invertTilt = s.esp32InvertTilt,
+            maxSpeedDegPerSec = s.esp32MaxSpeedDps,
+            isCalibrated = s.esp32Calibrated,
+            liveMovementArmed = s.esp32LiveArmed && !headMotionController.estopLatched,
+        )
     }
 
-    fun testActuatorCenter() {
-        val ok = headActuator.center()
-        if (!ok) {
-            _uiState.update { it.copy(errorBanner = headActuator.statusText) }
+    private fun refreshEsp32UiState() {
+        _uiState.update {
+            it.copy(
+                esp32Status = headMotionController.statusText,
+                esp32Connected = headMotionController.connectionState == ActuatorConnectionState.CONNECTED,
+                esp32LiveArmed = headMotionController.isLiveMovementPermitted,
+                esp32EstopLatched = headMotionController.estopLatched,
+                esp32SimulatedYaw = headMotionController.simulator.simulatedYawDeg,
+                esp32SimulatedPitch = headMotionController.simulator.simulatedPitchDeg,
+            )
         }
+    }
+
+    // Isolated ESP32 pan/tilt enclosure hooks (safe no-op when disabled or disconnected)
+    fun pushActuatorPose(pose: AvatarPose, expression: RobotExpression) {
+        val state = _uiState.value
+        val frame = headMotionController.stepAndMaybeSend(
+            pose = pose,
+            expression = expression,
+            phase = state.phase,
+            dtSec = 1f / 30f,
+            thermalLevel = resourceMonitor.snapshot().thermalLevel,
+        )
+        if (frame != null && headMotionController.simulatedMode) {
+            _uiState.update {
+                it.copy(
+                    esp32SimulatedYaw = headMotionController.simulator.simulatedYawDeg,
+                    esp32SimulatedPitch = headMotionController.simulator.simulatedPitchDeg,
+                )
+            }
+        }
+    }
+
+    fun testActuatorCenter() = centerEsp32()
+
+    fun startBleScan() {
+        bleActuator.startScan()
+        refreshEsp32UiState()
+    }
+
+    fun stopBleScan() {
+        bleActuator.stopScan()
+        refreshEsp32UiState()
+    }
+
+    fun connectEsp32(address: String = "") {
+        val s = _uiState.value.settings
+        val target = if (s.esp32SimulatedMode) "SIMULATED" else address.ifBlank { s.esp32DeviceAddress }
+        if (!s.esp32HeadEnabled) {
+            updateSettings(s.copy(esp32HeadEnabled = true, esp32DeviceAddress = if (!s.esp32SimulatedMode) target else s.esp32DeviceAddress))
+        } else if (!s.esp32SimulatedMode && target.isNotBlank() && target != s.esp32DeviceAddress) {
+            updateSettings(s.copy(esp32DeviceAddress = target))
+        }
+        val ok = headMotionController.connect(target)
+        refreshEsp32UiState()
+        if (!ok) {
+            _uiState.update { it.copy(errorBanner = headMotionController.statusText) }
+        }
+    }
+
+    fun disconnectEsp32() {
+        headMotionController.disconnect()
+        updateSettings(_uiState.value.settings.copy(esp32LiveArmed = false))
+        refreshEsp32UiState()
+    }
+
+    fun centerEsp32() {
+        val ok = headMotionController.center()
+        refreshEsp32UiState()
+        if (!ok) _uiState.update { it.copy(errorBanner = headMotionController.statusText) }
+    }
+
+    fun jogEsp32(deltaYawDeg: Float, deltaPitchDeg: Float) {
+        val ok = headMotionController.jog(deltaYawDeg, deltaPitchDeg)
+        refreshEsp32UiState()
+        if (!ok) _uiState.update { it.copy(errorBanner = headMotionController.statusText) }
+    }
+
+    fun triggerHeadGesture(gesture: HeadGesture, forCalibration: Boolean = false) {
+        headMotionController.triggerGesture(gesture, forceForCalibration = forCalibration)
+        refreshEsp32UiState()
+    }
+
+    fun setEsp32CalibratedAndArmed(calibrated: Boolean, armed: Boolean) {
+        val updated = _uiState.value.settings.copy(
+            esp32Calibrated = calibrated,
+            esp32LiveArmed = armed && calibrated && !headMotionController.estopLatched,
+        )
+        updateSettings(updated)
+        refreshEsp32UiState()
+    }
+
+    fun triggerEmergencyMotionStop() {
+        headMotionController.emergencyStop()
+        updateSettings(_uiState.value.settings.copy(esp32LiveArmed = false))
+        TessDiagnostics.record("ESP32-ESTOP", "Emergency motion stop triggered by user")
+        refreshEsp32UiState()
+    }
+
+    fun clearEmergencyMotionStop() {
+        headMotionController.clearEmergencyStop(rearmLive = false)
+        TessDiagnostics.record("ESP32-ESTOP", "Emergency motion stop cleared (live motion remains disarmed)")
+        refreshEsp32UiState()
     }
 
     // LLM Model Manager actions
@@ -1349,10 +1535,24 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                     animationController.setEmotionState(reply.emotion, 1.0f)
                 }
                 val finalRobotExpr = when (reply.emotion) {
-                    Emotion.LAUGHING, Emotion.HAPPY -> RobotExpression.AMUSEMENT
-                    Emotion.SURPRISED -> RobotExpression.SURPRISE
-                    Emotion.PLAYFUL -> RobotExpression.SKEPTICISM
+                    Emotion.LAUGHING -> RobotExpression.AMUSEMENT
+                    Emotion.HAPPY -> RobotExpression.HAPPINESS
+                    Emotion.SURPRISED -> RobotExpression.EXCITEMENT
+                    Emotion.PLAYFUL -> RobotExpression.SARCASM
+                    Emotion.EMPATHETIC -> RobotExpression.CONCERN
+                    Emotion.CURIOUS -> RobotExpression.CONFUSION
+                    Emotion.THOUGHTFUL -> RobotExpression.THINKING
                     else -> RobotExpression.SPEAKING
+                }
+                val replyGesture = when (finalRobotExpr) {
+                    RobotExpression.HAPPINESS, RobotExpression.AMUSEMENT -> HeadGesture.NOD
+                    RobotExpression.SARCASM, RobotExpression.ANNOYANCE -> HeadGesture.SHAKE
+                    RobotExpression.CONFUSION, RobotExpression.CONCERN -> HeadGesture.CURIOUS_TILT
+                    RobotExpression.EXCITEMENT -> HeadGesture.GREETING_PERK
+                    else -> HeadGesture.NONE
+                }
+                if (replyGesture != HeadGesture.NONE) {
+                    headMotionController.triggerGesture(replyGesture)
                 }
                 _uiState.update {
                     it.copy(
@@ -1452,10 +1652,12 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     fun updateSettings(updated: CompanionSettings) {
         val oldNews = _uiState.value.settings.proactiveNewsEnabled
         val oldBanter = _uiState.value.settings.deskBanterEnabled
+        val oldAutonomy = _uiState.value.settings.autonomyEnabled
         brain.clearReachabilityCache()
         memoryStore.saveSettings(updated)
         animationController.reducedMotion = updated.reducedMotion
         headActuator.enabled = updated.esp32HeadEnabled
+        syncHeadControllerFromSettings(updated)
         localLlmService.syncCatalogStatus(updated.selectedModelId)
         kokoroTtsService.syncCatalogStatus(updated.selectedVoicePackId, updated.selectedVoiceId)
         reflexAudioCache.refreshProgress(
@@ -1468,13 +1670,21 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
                 settings = updated,
                 sourceLabel = resolveSourceLabel(updated),
                 newsStatus = if (!updated.proactiveNewsEnabled) "News radar off" else if (!oldNews) "News radar enabled" else it.newsStatus,
+                autonomyStatus = if (updated.autonomyEnabled) "Autonomy on (${updated.autonomyCooldownMinutes}m cooldown)" else "Autonomy off",
+                esp32Status = headMotionController.statusText,
+                esp32Connected = headMotionController.connectionState == ActuatorConnectionState.CONNECTED,
+                esp32LiveArmed = headMotionController.isLiveMovementPermitted,
+                esp32EstopLatched = headMotionController.estopLatched,
             )
         }
         if (!updated.proactiveNewsEnabled) pendingNews = null
-        if (!updated.proactiveNewsEnabled && !updated.deskBanterEnabled) {
+        if (!updated.proactiveNewsEnabled && !updated.deskBanterEnabled && !updated.autonomyEnabled) {
             newsJob?.cancel()
             newsJob = null
-        } else if ((!oldNews && updated.proactiveNewsEnabled) || (!oldBanter && updated.deskBanterEnabled)) {
+        } else if ((!oldNews && updated.proactiveNewsEnabled) ||
+            (!oldBanter && updated.deskBanterEnabled) ||
+            (!oldAutonomy && updated.autonomyEnabled)
+        ) {
             newsPaused = false
             nextNewsCheck = 0L
             startNewsLoop()
@@ -1501,6 +1711,8 @@ class TessViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         reflexAudioCache.pauseWarmup()
+        headMotionController.disconnect()
+        bleActuator.release()
         headActuator.disconnect()
         speechController.release()
         localLlmService.release()

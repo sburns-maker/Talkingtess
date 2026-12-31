@@ -1,10 +1,15 @@
 package com.talkingtess.avatar.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
 import android.view.TextureView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import com.talkingtess.avatar.hardware.HeadGesture
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -360,7 +365,7 @@ fun VideoCallScreen(
                 cloudUsage = cloudUsage,
                 deviceProfileLabel = viewModel.deviceProfile.displayName,
                 deviceModelHint = viewModel.deviceProfile.recommendedModelHint,
-                actuatorStatus = viewModel.headActuator.statusText,
+                actuatorStatus = uiState.esp32Status,
                 deviceSnapshot = viewModel.deviceSnapshot(),
                 ttsStatus = viewModel.ttsStatusSummary(),
                 onOpenRobotMode = onOpenRobotMode,
@@ -376,6 +381,7 @@ fun VideoCallScreen(
                 onSaveSettings = { viewModel.updateSettings(it) },
                 onTestConnection = { viewModel.testBackendConnection() },
                 onTestVoice = { viewModel.testVoice() },
+                viewModel = viewModel,
             )
         }
     }
@@ -793,6 +799,7 @@ private fun SettingsSheet(
     onSaveSettings: (CompanionSettings) -> Unit,
     onTestConnection: () -> Unit,
     onTestVoice: () -> Unit,
+    viewModel: TessViewModel,
 ) {
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
     var cloudKeyDraft by remember { mutableStateOf("") }
@@ -1089,9 +1096,26 @@ private fun SettingsSheet(
         SettingSwitchRow("Quiet hours (${draft.quietHoursStart}:00–${draft.quietHoursEnd}:00)", draft.quietHoursEnabled) {
             draft = draft.copy(quietHoursEnabled = it); onSaveSettings(draft)
         }
+        SettingSwitchRow("Autonomous companion mode", draft.autonomyEnabled) {
+            draft = draft.copy(autonomyEnabled = it); onSaveSettings(draft)
+        }
+        Text("Autonomy cooldown: ${draft.autonomyCooldownMinutes} min", fontSize = 12.sp, color = TextSecondary)
+        Slider(
+            value = draft.autonomyCooldownMinutes.toFloat(),
+            onValueChange = { draft = draft.copy(autonomyCooldownMinutes = it.roundToInt()) },
+            onValueChangeFinished = { onSaveSettings(draft) },
+            valueRange = 2f..30f,
+        )
         SettingSwitchRow("Proactive news · CNN, BBC, Guardian", draft.proactiveNewsEnabled) {
             draft = draft.copy(proactiveNewsEnabled = it); onSaveSettings(draft)
         }
+        Text("News polling interval: ${draft.newsPollIntervalMinutes} min", fontSize = 12.sp, color = TextSecondary)
+        Slider(
+            value = draft.newsPollIntervalMinutes.toFloat(),
+            onValueChange = { draft = draft.copy(newsPollIntervalMinutes = it.roundToInt()) },
+            onValueChangeFinished = { onSaveSettings(draft) },
+            valueRange = 10f..60f,
+        )
         SettingSwitchRow("Spontaneous desk banter (mic off)", draft.deskBanterEnabled) {
             draft = draft.copy(deskBanterEnabled = it); onSaveSettings(draft)
         }
@@ -1124,32 +1148,172 @@ private fun SettingsSheet(
         }
 
         HorizontalDivider(color = GlassBorder)
-        Text("Hardware & ESP32 Head (Preview)", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        val blePermLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions(),
+        ) { perms ->
+            val ok = perms.values.all { it }
+            if (ok) viewModel.startBleScan()
+        }
+        Text("ESP32 Pan/Tilt Enclosure", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
         Text(
             text = "Profile: $deviceProfileLabel · Recommended: $deviceModelHint",
             fontSize = 12.sp,
             color = AccentTeal,
         )
-        SettingSwitchRow("Enable ESP32 BLE pan/tilt head interface", draft.esp32HeadEnabled) {
+        Text("Status: $actuatorStatus", fontSize = 11.sp, color = TextSecondary)
+        if (draft.esp32SimulatedMode && state.esp32Connected) {
+            Text(
+                "Simulated Pose · Yaw: ${"%.1f".format(state.esp32SimulatedYaw)}° · Pitch: ${"%.1f".format(state.esp32SimulatedPitch)}°",
+                fontSize = 11.sp,
+                color = AccentTeal,
+            )
+        }
+        SettingSwitchRow("Enable ESP32 head controller", draft.esp32HeadEnabled) {
             draft = draft.copy(esp32HeadEnabled = it); onSaveSettings(draft)
         }
         if (draft.esp32HeadEnabled) {
-            OutlinedTextField(
-                value = draft.esp32DeviceAddress,
-                onValueChange = { draft = draft.copy(esp32DeviceAddress = it) },
-                label = { Text("ESP32 BLE Address (optional)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(onClick = { onSaveSettings(draft) }, modifier = Modifier.weight(1f)) {
-                    Text("Save Address", color = TextPrimary, fontSize = 12.sp)
+            SettingSwitchRow("Simulated hardware mode (no ESP32 needed)", draft.esp32SimulatedMode) {
+                draft = draft.copy(esp32SimulatedMode = it, esp32LiveArmed = false); onSaveSettings(draft)
+            }
+            if (!draft.esp32SimulatedMode) {
+                OutlinedTextField(
+                    value = draft.esp32DeviceAddress,
+                    onValueChange = { draft = draft.copy(esp32DeviceAddress = it) },
+                    label = { Text("ESP32 BLE Address") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                blePermLauncher.launch(
+                                    arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT),
+                                )
+                            } else {
+                                viewModel.startBleScan()
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Scan BLE", color = TextPrimary, fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = { viewModel.stopBleScan() },
+                        modifier = Modifier.weight(0.8f),
+                    ) { Text("Stop Scan", color = TextPrimary, fontSize = 12.sp) }
                 }
-                OutlinedButton(onClick = onTestActuatorCenter, modifier = Modifier.weight(1f)) {
-                    Text("Center Head", color = TextPrimary, fontSize = 12.sp)
+                state.esp32DiscoveredDevices.forEach { dev ->
+                    OutlinedButton(
+                        onClick = {
+                            draft = draft.copy(esp32DeviceAddress = dev.address)
+                            onSaveSettings(draft)
+                            viewModel.connectEsp32(dev.address)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("${dev.name} (${dev.address}) ${dev.rssi}dBm", color = AccentTeal, fontSize = 11.sp)
+                    }
                 }
             }
-            Text("Status: $actuatorStatus", fontSize = 11.sp, color = TextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { onSaveSettings(draft); viewModel.connectEsp32(draft.esp32DeviceAddress) },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color(0xFF0E1D21)),
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (draft.esp32SimulatedMode) "Connect Sim" else "Connect BLE", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = { viewModel.disconnectEsp32() },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Disconnect", color = TextPrimary, fontSize = 12.sp) }
+            }
+            // Configurable pin assignments & soft limits (verify on actual assembly!)
+            var panPinText by remember(draft.esp32PanPin) { mutableStateOf(draft.esp32PanPin.toString()) }
+            var tiltPinText by remember(draft.esp32TiltPin) { mutableStateOf(draft.esp32TiltPin.toString()) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = panPinText,
+                    onValueChange = { panPinText = it.filter(Char::isDigit).take(2) },
+                    label = { Text("Pan GPIO") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = tiltPinText,
+                    onValueChange = { tiltPinText = it.filter(Char::isDigit).take(2) },
+                    label = { Text("Tilt GPIO") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(onClick = {
+                    val p = panPinText.toIntOrNull()?.coerceIn(0, 39) ?: draft.esp32PanPin
+                    val t = tiltPinText.toIntOrNull()?.coerceIn(0, 39) ?: draft.esp32TiltPin
+                    draft = draft.copy(esp32PanPin = p, esp32TiltPin = t)
+                    onSaveSettings(draft)
+                }) { Text("Save Pins", color = TextPrimary, fontSize = 11.sp) }
+            }
+            Text("Pan neutral trim: ${"%.0f".format(draft.esp32PanNeutralOffsetDeg)}° · Max speed: ${"%.0f".format(draft.esp32MaxSpeedDps)}°/s", fontSize = 11.sp, color = TextSecondary)
+            Slider(
+                value = draft.esp32PanNeutralOffsetDeg,
+                onValueChange = { draft = draft.copy(esp32PanNeutralOffsetDeg = it) },
+                onValueChangeFinished = { onSaveSettings(draft) },
+                valueRange = -20f..20f,
+            )
+            Slider(
+                value = draft.esp32MaxSpeedDps,
+                onValueChange = { draft = draft.copy(esp32MaxSpeedDps = it) },
+                onValueChangeFinished = { onSaveSettings(draft) },
+                valueRange = 20f..160f,
+            )
+            Text("Tilt neutral trim: ${"%.0f".format(draft.esp32TiltNeutralOffsetDeg)}°", fontSize = 11.sp, color = TextSecondary)
+            Slider(
+                value = draft.esp32TiltNeutralOffsetDeg,
+                onValueChange = { draft = draft.copy(esp32TiltNeutralOffsetDeg = it) },
+                onValueChangeFinished = { onSaveSettings(draft) },
+                valueRange = -20f..20f,
+            )
+            SettingSwitchRow("Invert Pan axis", draft.esp32InvertPan) {
+                draft = draft.copy(esp32InvertPan = it); onSaveSettings(draft)
+            }
+            SettingSwitchRow("Invert Tilt axis", draft.esp32InvertTilt) {
+                draft = draft.copy(esp32InvertTilt = it); onSaveSettings(draft)
+            }
+            Text("Calibration & Test Gestures", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                OutlinedButton(onClick = { viewModel.jogEsp32(-10f, 0f) }) { Text("Pan -10°", fontSize = 11.sp, color = TextPrimary) }
+                OutlinedButton(onClick = { viewModel.centerEsp32() }) { Text("Center", fontSize = 11.sp, color = TextPrimary) }
+                OutlinedButton(onClick = { viewModel.jogEsp32(10f, 0f) }) { Text("Pan +10°", fontSize = 11.sp, color = TextPrimary) }
+                OutlinedButton(onClick = { viewModel.jogEsp32(0f, 8f) }) { Text("Tilt +8°", fontSize = 11.sp, color = TextPrimary) }
+                OutlinedButton(onClick = { viewModel.jogEsp32(0f, -8f) }) { Text("Tilt -8°", fontSize = 11.sp, color = TextPrimary) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { viewModel.triggerHeadGesture(HeadGesture.NOD, forCalibration = true) }, modifier = Modifier.weight(1f)) {
+                    Text("Nod", fontSize = 11.sp, color = TextPrimary)
+                }
+                OutlinedButton(onClick = { viewModel.triggerHeadGesture(HeadGesture.SHAKE, forCalibration = true) }, modifier = Modifier.weight(1f)) {
+                    Text("Shake", fontSize = 11.sp, color = TextPrimary)
+                }
+                OutlinedButton(onClick = { viewModel.triggerHeadGesture(HeadGesture.CURIOUS_TILT, forCalibration = true) }, modifier = Modifier.weight(1f)) {
+                    Text("Tilt", fontSize = 11.sp, color = TextPrimary)
+                }
+            }
+            SettingSwitchRow("Mark calibrated & safe", draft.esp32Calibrated) {
+                draft = draft.copy(esp32Calibrated = it, esp32LiveArmed = it && draft.esp32LiveArmed)
+                viewModel.setEsp32CalibratedAndArmed(it, draft.esp32LiveArmed)
+            }
+            SettingSwitchRow("Arm live automatic servo motion", state.esp32LiveArmed) { arm ->
+                viewModel.setEsp32CalibratedAndArmed(draft.esp32Calibrated, arm)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { viewModel.triggerEmergencyMotionStop() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F), contentColor = Color.White),
+                    modifier = Modifier.weight(1f),
+                ) { Text("EMERGENCY STOP", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                if (state.esp32EstopLatched) {
+                    OutlinedButton(onClick = { viewModel.clearEmergencyMotionStop() }, modifier = Modifier.weight(0.8f)) {
+                        Text("Clear E-STOP", color = AccentAmber, fontSize = 11.sp)
+                    }
+                }
+            }
         }
 
         PerformanceDiagnosticsSection(
