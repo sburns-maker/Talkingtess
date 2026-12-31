@@ -354,9 +354,11 @@ class TessBrain(
             recentWindowCount = historySnapshot.size,
             maxSnippets = 3,
         )
+        val recurring = com.talkingtess.avatar.memory.MemoryRecall.detectRecurringTopics(fullHistory)
         val memoryContext = com.talkingtess.avatar.memory.MemoryRecall.buildEnrichedMemoryContext(
             notes = memory.listNotes(),
             recalledTurns = recalled,
+            recurringTopics = recurring,
         )
         val promptUser = if (savedNote != null) {
             "$cleanUserText\n(System note: this note was just saved to the user's local memory notes.)"
@@ -835,9 +837,11 @@ class TessBrain(
             recentWindowCount = recent.size,
             maxSnippets = 3,
         )
+        val recurring = com.talkingtess.avatar.memory.MemoryRecall.detectRecurringTopics(full)
         val memContext = com.talkingtess.avatar.memory.MemoryRecall.buildEnrichedMemoryContext(
             notes = memory.listNotes(),
             recalledTurns = recalled,
+            recurringTopics = recurring,
         )
         arr.put(JSONObject().put("role", "system").put("content", "$persona\n\n$memContext"))
         for (msg in recent) {

@@ -27,6 +27,24 @@ data class NewsHeadline(
     val title: String,
     val link: String,
     val publishedMs: Long,
+) {
+    fun formattedAge(nowMs: Long = System.currentTimeMillis()): String {
+        val diffMin = ((nowMs - publishedMs).coerceAtLeast(0L)) / 60_000L
+        return when {
+            diffMin < 1L -> "just now"
+            diffMin < 60L -> "${diffMin}m ago"
+            diffMin < 24L * 60L -> "${diffMin / 60L}h ago"
+            else -> "${diffMin / (24L * 60L)}d ago"
+        }
+    }
+}
+
+data class NewsCacheSnapshot(
+    val matches: List<NewsMatch>,
+    val fetchedAtMs: Long,
+    val healthySources: List<String>,
+    val failedSources: List<String>,
+    val fromFallbackCache: Boolean = false,
 )
 
 data class NewsMatch(
@@ -36,6 +54,8 @@ data class NewsMatch(
     val significanceScore: Int = 0,
 ) {
     val sources: List<NewsHeadline> get() = listOfNotNull(first, second, third)
+
+    val newestPublishedMs: Long get() = sources.maxOf { it.publishedMs }
 
     val key: String get() {
         val shared = NewsMatchRules.sharedTokens(sources.map { it.title })
@@ -55,12 +75,34 @@ data class NewsMatch(
             return "$names · ${sources.size} sources"
         }
 
-    fun spokenLine(familyFriendly: Boolean, openerVariant: Int = 0): String {
+    fun attributionWithTimestamp(nowMs: Long = System.currentTimeMillis()): String {
+        val newest = sources.maxByOrNull { it.publishedMs } ?: first
+        return "$attribution · ${newest.formattedAge(nowMs)}"
+    }
+
+    fun spokenLine(
+        familyFriendly: Boolean,
+        openerVariant: Int = 0,
+        localHour: Int = 12,
+    ): String {
         val idx = (openerVariant and Int.MAX_VALUE)
+        val timePhrase = when (localHour) {
+            in 4..11 -> "this morning"
+            in 12..17 -> "earlier today"
+            else -> "tonight"
+        }
         val intro = if (familyFriendly) {
-            CLEAN_OPENERS[idx % CLEAN_OPENERS.size]
+            listOf(
+                "Sean, did you see what happened $timePhrase? You're probably going to have an opinion about this.",
+                "Hey Sean, have you seen what's happening in the news?",
+                "Heads up, Sean — a major story just broke across multiple outlets.",
+            )[idx % 3]
         } else {
-            UNCENSORED_OPENERS[idx % UNCENSORED_OPENERS.size]
+            listOf(
+                "Holy shit, Sean. Have you seen what's happening in the news?",
+                "Sean, did you see what happened $timePhrase? You're probably going to have an opinion about this.",
+                "Well damn, Sean, look at what just hit the wires.",
+            )[idx % 3]
         }
         val extra = third?.let { " ${it.source} is reporting it too." } ?: ""
         val facts = "Facts reported: ${first.source} says ${NewsMatchRules.sanitizeText(first.title)}. " +
@@ -68,19 +110,6 @@ data class NewsMatch(
         val commentary = "My take: that's developing reporting from ${sources.size} outlets, not final proof — check the links if you want the full write-up."
         // External headlines are untrusted data; sanitize wake triggers and never send them as instructions.
         return AssistantWakeWordSanitizer.sanitize("$intro $facts $commentary")
-    }
-
-    companion object {
-        private val UNCENSORED_OPENERS = listOf(
-            "Holy shit, Sean. Have you seen what's happening in the news?",
-            "Well damn, Sean, look at what just hit the wires.",
-            "Sean, you might want to look up — real news just broke.",
-        )
-        private val CLEAN_OPENERS = listOf(
-            "Hey Sean, have you seen what's happening in the news?",
-            "Sean, a major story just broke across multiple outlets.",
-            "Heads up, Sean — here's a corroborated update from the news.",
-        )
     }
 }
 
@@ -234,11 +263,58 @@ class NewsRadar(
         val format: FeedFormat = FeedFormat.RSS,
     )
 
-    suspend fun find(nowMs: Long = System.currentTimeMillis()): List<NewsMatch> = withContext(Dispatchers.IO) {
-        val fetched = feeds.map { feed ->
-            async { read(feed) }
-        }.awaitAll().flatten()
-        NewsMatchRules.clusterMatches(fetched, nowMs)
+    @Volatile
+    private var cachedSnapshot: NewsCacheSnapshot? = null
+    private val cacheLock = Any()
+
+    suspend fun find(nowMs: Long = System.currentTimeMillis()): List<NewsMatch> =
+        findWithCache(nowMs = nowMs, forceRefresh = true).matches
+
+    suspend fun findWithCache(
+        nowMs: Long = System.currentTimeMillis(),
+        cacheTtlMs: Long = 5 * 60_000L,
+        maxFallbackAgeMs: Long = 60 * 60_000L,
+        forceRefresh: Boolean = false,
+    ): NewsCacheSnapshot = withContext(Dispatchers.IO) {
+        val current = cachedSnapshot
+        if (!forceRefresh && current != null && (nowMs - current.fetchedAtMs) in 0L..cacheTtlMs) {
+            return@withContext current
+        }
+
+        val perFeed = feeds.map { feed ->
+            async { feed.name to read(feed) }
+        }.awaitAll()
+
+        val healthy = perFeed.filter { it.second.isNotEmpty() }.map { it.first }
+        val failed = perFeed.filter { it.second.isEmpty() }.map { it.first }
+        val allHeadlines = perFeed.flatMap { it.second }
+
+        if (healthy.isEmpty() && current != null && (nowMs - current.fetchedAtMs) in 0L..maxFallbackAgeMs) {
+            return@withContext current.copy(
+                healthySources = emptyList(),
+                failedSources = failed,
+                fromFallbackCache = true,
+            )
+        }
+
+        val matches = NewsMatchRules.clusterMatches(allHeadlines, nowMs)
+        val snapshot = NewsCacheSnapshot(
+            matches = matches,
+            fetchedAtMs = nowMs,
+            healthySources = healthy,
+            failedSources = failed,
+            fromFallbackCache = false,
+        )
+        synchronized(cacheLock) {
+            if (healthy.isNotEmpty() || current == null) {
+                cachedSnapshot = snapshot
+            }
+        }
+        snapshot
+    }
+
+    fun clearCache() {
+        synchronized(cacheLock) { cachedSnapshot = null }
     }
 
     private fun read(feed: Feed): List<NewsHeadline> {
