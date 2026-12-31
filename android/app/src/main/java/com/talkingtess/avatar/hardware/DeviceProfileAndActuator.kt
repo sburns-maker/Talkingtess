@@ -121,9 +121,65 @@ data class Esp32Ack(
 )
 
 /**
- * Deterministic ASCII-framed serial/BLE protocol for future ESP32 pan-tilt servo firmware.
+ * Configurable calibration & mechanical safety envelope for the ESP32 dual-servo enclosure.
+ * Defaults are conservative — verify pin assignments, horn alignment, and clearances on the
+ * actual 3D-printed assembly before enabling live movement.
+ */
+data class ServoCalibrationConfig(
+    val panPin: Int = 18,
+    val tiltPin: Int = 19,
+    val panMinDeg: Float = -45f,
+    val panMaxDeg: Float = 45f,
+    val tiltMinDeg: Float = -15f,
+    val tiltMaxDeg: Float = 20f,
+    val panCenterOffsetDeg: Float = 0f,
+    val tiltCenterOffsetDeg: Float = 0f,
+    val invertPan: Boolean = false,
+    val invertTilt: Boolean = false,
+    val maxSpeedDegPerSec: Float = 95f,
+    val isCalibrated: Boolean = false,
+    val liveMovementArmed: Boolean = false,
+) {
+    fun apply(raw: HeadPoseCommand): HeadPoseCommand {
+        val safePanMin = minOf(panMinDeg, panMaxDeg).coerceIn(HARD_MIN_PAN_DEG, 0f)
+        val safePanMax = maxOf(panMinDeg, panMaxDeg).coerceIn(0f, HARD_MAX_PAN_DEG)
+        val safeTiltMin = minOf(tiltMinDeg, tiltMaxDeg).coerceIn(HARD_MIN_TILT_DEG, 0f)
+        val safeTiltMax = maxOf(tiltMinDeg, tiltMaxDeg).coerceIn(0f, HARD_MAX_TILT_DEG)
+        val safeSpeedCap = maxSpeedDegPerSec.coerceIn(
+            Esp32ServoProtocol.MIN_SPEED_DEG_PER_SEC,
+            Esp32ServoProtocol.MAX_SPEED_DEG_PER_SEC,
+        )
+
+        val logicalYaw = (if (raw.yawDeg.isFinite()) raw.yawDeg else 0f) * (if (invertPan) -1f else 1f)
+        val logicalPitch = (if (raw.pitchDeg.isFinite()) raw.pitchDeg else 0f) * (if (invertTilt) -1f else 1f)
+        val clampedYaw = logicalYaw.coerceIn(safePanMin, safePanMax) + panCenterOffsetDeg.coerceIn(-20f, 20f)
+        val clampedPitch = logicalPitch.coerceIn(safeTiltMin, safeTiltMax) + tiltCenterOffsetDeg.coerceIn(-20f, 20f)
+        val clampedSpeed = (if (raw.speedDegPerSec.isFinite()) raw.speedDegPerSec else safeSpeedCap)
+            .coerceAtMost(safeSpeedCap)
+
+        return Esp32ServoProtocol.clamp(
+            HeadPoseCommand(
+                yawDeg = clampedYaw.coerceIn(HARD_MIN_PAN_DEG, HARD_MAX_PAN_DEG),
+                pitchDeg = clampedPitch.coerceIn(HARD_MIN_TILT_DEG, HARD_MAX_TILT_DEG),
+                speedDegPerSec = clampedSpeed,
+            ),
+        )
+    }
+
+    companion object {
+        const val HARD_MIN_PAN_DEG = -65f
+        const val HARD_MAX_PAN_DEG = 65f
+        const val HARD_MIN_TILT_DEG = -25f
+        const val HARD_MAX_TILT_DEG = 30f
+    }
+}
+
+/**
+ * Deterministic ASCII-framed serial/BLE protocol for ESP32 pan-tilt servo firmware.
  * Target transport: BLE Nordic UART Service (NUS).
- * Frame format: `TESS1 Y:+12.5 P:-04.0 V:090 C:<XX>\n` where XX is XOR CRC-8 over payload before ` C:`.
+ * Pose frame : `TESS1 Y:+12.5 P:-04.0 V:090 C:<XX>\n`
+ * Safety cmds: `TESS1 ESTOP C:<XX>\n`, `TESS1 RESUME C:<XX>\n`
+ * XX = uppercase hex XOR CRC-8 over ASCII payload before ` C:`.
  */
 object Esp32ServoProtocol {
     const val NUS_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -163,6 +219,16 @@ object Esp32ServoProtocol {
         )
         val checksum = crc8Xor(payload)
         return String.format(Locale.US, "%s C:%02X\n", payload, checksum)
+    }
+
+    fun encodeEmergencyStop(): String {
+        val payload = "TESS1 ESTOP"
+        return String.format(Locale.US, "%s C:%02X\n", payload, crc8Xor(payload))
+    }
+
+    fun encodeResume(): String {
+        val payload = "TESS1 RESUME"
+        return String.format(Locale.US, "%s C:%02X\n", payload, crc8Xor(payload))
     }
 
     fun parseAck(line: String): Esp32Ack {
