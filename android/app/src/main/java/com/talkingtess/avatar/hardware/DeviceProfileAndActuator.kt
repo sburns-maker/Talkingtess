@@ -234,10 +234,16 @@ class HeadActuatorBridge(
         val basePitch = (pose.headPitch + pose.neckPitch) * radToDeg * 1.2f
         val (exprYaw, exprPitch, speed) = when (expression) {
             RobotExpression.SLEEP -> Triple(0f, -18f, 35f)
+            RobotExpression.SLEEPINESS -> Triple(-4f, -12f, 40f)
             RobotExpression.BOREDOM -> Triple(-12f, -10f, 45f)
             RobotExpression.LISTENING -> Triple(0f, 6f, 95f)
             RobotExpression.THINKING -> Triple(14f, 8f, 65f)
+            RobotExpression.HAPPINESS -> Triple(0f, 4f, 105f)
+            RobotExpression.EXCITEMENT -> Triple(0f, 12f, 145f)
             RobotExpression.SURPRISE -> Triple(0f, 10f, 150f)
+            RobotExpression.CONCERN -> Triple(-6f, -4f, 60f)
+            RobotExpression.ANNOYANCE -> Triple(8f, -5f, 90f)
+            RobotExpression.SARCASM -> Triple(-9f, 4f, 80f)
             RobotExpression.SKEPTICISM -> Triple(-8f, 4f, 85f)
             RobotExpression.EYE_ROLL -> Triple(10f, 9f, 110f)
             RobotExpression.AMUSEMENT -> Triple(0f, 5f, 120f)

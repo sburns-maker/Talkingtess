@@ -13,12 +13,18 @@ enum class RobotExpression {
     LISTENING,
     THINKING,
     SPEAKING,
+    HAPPINESS,
+    EXCITEMENT,
     SKEPTICISM,
+    SARCASM,
     EYE_ROLL,
     AMUSEMENT,
     CONFUSION,
+    CONCERN,
+    ANNOYANCE,
     SURPRISE,
     BOREDOM,
+    SLEEPINESS,
     SLEEP,
 }
 
@@ -443,12 +449,23 @@ class ReflexSelector(
         return when {
             norm in LAUGH_TRIGGERS || containsAnyWord(norm, setOf("haha", "hehe", "lol", "funny", "hilarious", "joke")) ->
                 RobotExpression.AMUSEMENT
+            listOf("let's go", "lets go", "hell yeah", "woohoo").any { norm.contains(it) } ||
+                containsAnyWord(norm, setOf("awesome", "amazing", "excited", "stoked", "yay")) ->
+                RobotExpression.EXCITEMENT
+            listOf("rough day", "bad day", "hard day").any { norm.contains(it) } ||
+                containsAnyWord(norm, setOf("stressed", "worried", "sad", "hurt", "sick", "tired", "overwhelmed")) ->
+                RobotExpression.CONCERN
+            listOf("hate this", "stupid bug", "so annoying", "drives me crazy").any { norm.contains(it) } ||
+                containsAnyWord(norm, setOf("annoying", "broken", "ugh", "frustrated", "sucks")) ->
+                RobotExpression.ANNOYANCE
             norm in CONFUSION_TRIGGERS ||
                 listOf("wait what", "makes no sense", "what the hell", "what is happening", "don't get it", "dont get it").any { norm.contains(it) } ||
                 containsAnyWord(norm, setOf("huh", "confused", "confusing", "weird", "wtf")) ->
                 RobotExpression.CONFUSION
             norm in SURPRISE_TRIGGERS || containsAnyWord(norm, setOf("whoa", "wow", "seriously", "unbelievable")) ->
                 RobotExpression.SURPRISE
+            listOf("sure thing", "oh genius").any { norm.contains(it) } || norm == "obviously" ->
+                RobotExpression.SARCASM
             norm in SARCASM_TRIGGERS || norm in PLAYFUL_INSULT_TRIGGERS ||
                 listOf("yeah right", "whatever", "obviously", "oh really", "alexa", "siri").any { norm.contains(it) } ->
                 RobotExpression.EYE_ROLL
@@ -456,6 +473,9 @@ class ReflexSelector(
                 RobotExpression.SKEPTICISM
             norm in BOREDOM_TRIGGERS || norm.contains("bored") || norm.contains("boring") ->
                 RobotExpression.BOREDOM
+            listOf("love it", "thank you").any { norm.contains(it) } ||
+                containsAnyWord(norm, setOf("happy", "glad", "thanks", "grateful")) ->
+                RobotExpression.HAPPINESS
             norm in GREETINGS ->
                 RobotExpression.AMUSEMENT
             else -> RobotExpression.THINKING

@@ -64,8 +64,11 @@ object DeskDisplayPolicy {
             phase == ConversationPhase.LISTENING ||
             expression == RobotExpression.EYE_ROLL ||
             expression == RobotExpression.SURPRISE ||
-            expression == RobotExpression.CONFUSION
-        return if (highMotion) 16L else 33L // ~60 FPS active / ~30 FPS idle
+            expression == RobotExpression.CONFUSION ||
+            expression == RobotExpression.EXCITEMENT
+        if (highMotion) return 16L // ~60 FPS active
+        if (expression == RobotExpression.SLEEPINESS) return 50L // ~20 FPS drowsy
+        return 33L // ~30 FPS idle
     }
 
     /**
@@ -76,9 +79,10 @@ object DeskDisplayPolicy {
 }
 
 /**
- * Lightweight display-only projection of the mouth and eye rig plus Mini Tess v2.9.0
- * coordinated expression kinematics (skepticism, eye roll, amusement, confusion,
- * surprise, boredom, sleep).
+ * Lightweight display-only projection of the mouth and eye rig plus Mini Tess v2.9.1
+ * coordinated expression kinematics covering idle, listening, thinking, speaking,
+ * happiness, excitement, confusion, concern, annoyance, amusement, sleepiness, sleep,
+ * sarcasm, skepticism, eye roll, surprise, and boredom.
  */
 data class RobotFacePose(
     val blinkLeft: Float = 0f,
@@ -157,6 +161,54 @@ data class RobotFacePose(
                     browRaiseL = 0.10f + weight(BlendshapeIndex.BROW_OUTER_UP_L) * 0.4f
                     browRaiseR = 0.10f + weight(BlendshapeIndex.BROW_OUTER_UP_R) * 0.4f
                 }
+                RobotExpression.HAPPINESS -> {
+                    smile = maxOf(smile, 0.82f)
+                    droopL = 0.05f
+                    droopR = 0.05f
+                    browTiltL = -0.14f
+                    browTiltR = 0.14f
+                    browRaiseL = 0.25f
+                    browRaiseR = 0.25f
+                }
+                RobotExpression.EXCITEMENT -> {
+                    smile = maxOf(smile, 0.90f)
+                    browTiltL = -0.22f
+                    browTiltR = 0.22f
+                    browRaiseL = 0.75f
+                    browRaiseR = 0.75f
+                    gazeY = (gazeY + 0.16f + sin(expressionAgeSec.coerceAtLeast(0f) * 8f) * 0.08f).coerceIn(-1f, 1f)
+                }
+                RobotExpression.CONCERN -> {
+                    droopL = 0.16f
+                    droopR = 0.16f
+                    browTiltL = -0.32f
+                    browTiltR = 0.32f
+                    browRaiseL = 0.12f
+                    browRaiseR = 0.12f
+                    gazeY = -0.08f
+                    smile = 0.05f
+                }
+                RobotExpression.ANNOYANCE -> {
+                    droopL = 0.42f
+                    droopR = 0.42f
+                    browTiltL = 0.42f
+                    browTiltR = -0.42f
+                    browRaiseL = -0.35f
+                    browRaiseR = -0.35f
+                    mouthSkew = -0.35f
+                    smile = 0.02f
+                }
+                RobotExpression.SARCASM -> {
+                    droopL = 0.38f
+                    droopR = 0.10f
+                    browTiltL = 0.28f
+                    browTiltR = -0.32f
+                    browRaiseL = -0.22f
+                    browRaiseR = 0.70f
+                    gazeX = 0.42f
+                    mouthSkew = -0.60f
+                    smile = 0.40f
+                }
                 RobotExpression.SKEPTICISM -> {
                     droopL = 0.36f
                     droopR = 0.04f
@@ -227,6 +279,15 @@ data class RobotFacePose(
                     gazeX = -0.38f
                     gazeY = -0.18f
                     smile = 0.05f
+                }
+                RobotExpression.SLEEPINESS -> {
+                    sleeping = false
+                    droopL = 0.68f
+                    droopR = 0.68f
+                    browRaiseL = -0.25f
+                    browRaiseR = -0.25f
+                    gazeY = -0.25f
+                    smile = 0.14f
                 }
                 RobotExpression.SLEEP -> {
                     sleeping = true
